@@ -20,6 +20,7 @@ const { refreshIfStale } = require("./ambassadors");
 const { runHealth } = require("./health");
 const platform = require("./platform");
 const ytdlpUpdate = require("./ytdlpUpdate");
+const { clipboardLinks } = require("./clipboard");
 
 const PORT = Number(process.env.CNS_PORT) || 8934;
 // The release number (the VERSION file ships next to server/ and assets/).
@@ -490,6 +491,21 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === "GET" && url.pathname === "/ping") {
     sendJson(res, 200, { ok: true, stale: codeIsStale(), version: HELPER_VERSION });
+    return;
+  }
+
+  // The links behind a pasted spreadsheet list. The custom header keeps web pages out: a browser
+  // won't send it cross-site (it isn't in Access-Control-Allow-Headers), only the panel does.
+  if (req.method === "POST" && url.pathname === "/clipboard-links") {
+    if (req.headers["x-clip-n-shipper"] !== "panel") {
+      sendJson(res, 403, { error: "Not allowed." });
+      return;
+    }
+    try {
+      sendJson(res, 200, await clipboardLinks());
+    } catch (e) {
+      sendJson(res, 500, { error: e.message });
+    }
     return;
   }
 

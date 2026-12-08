@@ -1,7 +1,7 @@
 const ppro = require("premierepro");
 
 // Bump on every edit so the panel header shows the reload actually took.
-const BUILD = "b44";
+const BUILD = "b45";
 const HELPER_BASE = "http://localhost:8934";
 // The facecam section is sized to the whole webcam at full width, so none of
 // the webcam gets trimmed; gameplay gets the rest. The facecam never takes
@@ -1832,6 +1832,50 @@ function refreshPillRows() {
   });
 }
 
+// A pasted list becomes one row per clip, all in this sequence. A list copied from a spreadsheet
+// only puts words like "LINK" in the box, so the helper reads the addresses hidden behind them
+// from the clipboard. Plain addresses pasted together work even without that.
+async function handlePaste(c, entry, before) {
+  const pasted = entry.input.value;
+  let links = [];
+  try {
+    const res = await fetch(HELPER_BASE + "/clipboard-links", { method: "POST", headers: { "X-Clip-N-Shipper": "panel" } });
+    if (res.ok) {
+      const clip = await res.json();
+      // only when the clipboard is what was just pasted into this box
+      if (clip.firstLine && pasted.includes(clip.firstLine)) links = clip.links;
+    }
+  } catch (e) {
+    // the helper isn't running; plain addresses are still split up below
+  }
+  if (entry.input.value !== pasted || !c.rows.includes(entry)) return; // changed while we were looking
+  if (!links.length) {
+    const typed = splitLinks(pasted).map((l) => l.split(/\s/)[0]).filter(isClipUrl);
+    if (typed.length < 2) return;
+    links = typed;
+  }
+  // Pasted onto the end of a box that already had a link: that one stays where it is.
+  const keep = before && isClipUrl(before) && pasted.includes(before) ? before : "";
+  if (keep && links[0] === keep) links = links.slice(1);
+  if (!keep && links.length === 1 && pasted.trim() === links[0]) return; // an ordinary single link
+
+  const fill = (row, link) => {
+    row.input.value = link ? FIELD_INSET + link : "";
+    row.prevValue = row.input.value;
+    row.onLinkChanged();
+  };
+  const queue = links.slice();
+  fill(entry, keep || queue.shift());
+  for (const row of c.rows.slice(c.rows.indexOf(entry) + 1)) {
+    if (queue.length && !row.input.value.trim()) fill(row, queue.shift());
+  }
+  while (queue.length) {
+    addClipRow(c);
+    fill(c.rows[c.rows.length - 1], queue.shift());
+  }
+  if (links.length > 1) log(`Added ${links.length} links to this sequence.`);
+}
+
 function addClipRow(c) {
   const block = el("div", "clip-block");
   const row = el("div", "clip-row");
@@ -1851,7 +1895,16 @@ function addClipRow(c) {
     clearTimeout(entry.checkTimer);
     entry.checkTimer = setTimeout(() => validateRow(entry), 350);
   };
-  input.addEventListener("input", onLinkChanged);
+  entry.onLinkChanged = onLinkChanged;
+  entry.prevValue = "";
+  input.addEventListener("input", () => {
+    const before = entry.prevValue.trim();
+    const after = input.value.trim();
+    entry.prevValue = input.value;
+    onLinkChanged();
+    // Anything other than one typed or deleted character is a paste.
+    if (after && after !== before && Math.abs(after.length - before.length) !== 1) handlePaste(c, entry, before);
+  });
   input.addEventListener("change", onLinkChanged);
   row.appendChild(boxed(input));
   row.appendChild(removeBtn);
