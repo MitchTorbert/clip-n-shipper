@@ -36,8 +36,8 @@ const PILL_SERVICE_URL = "https://pill-generator-262830497959.us-central1.run.ap
 const OPEN_TARGETS = { space150: "https://www.space150.com/", pillgen: PILL_SERVICE_URL + "/" };
 // Files every project gets in its SFX folder (kept next to the helper, so they travel with it).
 const SHARED_SFX = ["bleep2.mp3", "vine-boom.mp3", "huh.mp3", "anime-wow-sound-effect.mp3"].map((f) => path.join(__dirname, "..", "assets", f));
-// The caption look ("Twitch Subtitles"), dropped into each project's GFX folder.
-const SHARED_STYLES = ["Twitch Subtitles.prtextstyle", "tiktok_template.png", "instagram_reels_template.png"].map((f) => path.join(__dirname, "..", "assets", f));
+// The caption look (the file name matches the style's name in Premiere, so it is imported once), dropped into each project's GFX folder.
+const SHARED_STYLES = ["Twitch Sutbitle SetUp-RoobertTW-Medium.prtextstyle", "tiktok_template.png", "instagram_reels_template.png"].map((f) => path.join(__dirname, "..", "assets", f));
 // Fraction of the pill generator's full size. 30% is the default the editing workflow uses.
 const DEFAULT_PILL_SCALE = 0.3;
 
