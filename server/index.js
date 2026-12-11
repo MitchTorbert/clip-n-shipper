@@ -20,7 +20,8 @@ const { refreshIfStale } = require("./ambassadors");
 const { runHealth } = require("./health");
 const platform = require("./platform");
 const ytdlpUpdate = require("./ytdlpUpdate");
-const { clipboardLinks } = require("./clipboard");
+const { clipboardLinks, writeClipboard } = require("./clipboard");
+const { writePreset } = require("./sequencePreset");
 
 const PORT = Number(process.env.CNS_PORT) || 8934;
 // The release number (the VERSION file ships next to server/ and assets/).
@@ -503,6 +504,33 @@ const server = http.createServer(async (req, res) => {
     }
     try {
       sendJson(res, 200, await clipboardLinks());
+    } catch (e) {
+      sendJson(res, 500, { error: e.message });
+    }
+    return;
+  }
+
+  // A sequence preset for a size and frame rate, so a new sequence counts time at the right speed.
+  if (req.method === "POST" && url.pathname === "/sequence-preset") {
+    try {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, { path: writePreset({ width: body.width, height: body.height, fps: body.fps }) });
+    } catch (e) {
+      sendJson(res, 400, { error: e.message });
+    }
+    return;
+  }
+
+  // Copies text (streamer names, support details) for the panel. Same header rule as above.
+  if (req.method === "POST" && url.pathname === "/clipboard-write") {
+    if (req.headers["x-clip-n-shipper"] !== "panel") {
+      sendJson(res, 403, { error: "Not allowed." });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      await writeClipboard(String(body.text || ""));
+      sendJson(res, 200, { ok: true });
     } catch (e) {
       sendJson(res, 500, { error: e.message });
     }

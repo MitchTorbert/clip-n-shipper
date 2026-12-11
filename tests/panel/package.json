@@ -1,0 +1,6 @@
+{
+  "name": "clip-n-shipper-panel-tests",
+  "private": true,
+  "scripts": { "test": "node run-flow.test.js && node extras.test.js" },
+  "devDependencies": { "jsdom": "^24.0.0" }
+}

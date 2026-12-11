@@ -99,4 +99,31 @@ async function clipboardLinks(pasteboard) {
   return parseClipboard(await readRaw(process.platform, pasteboard));
 }
 
-module.exports = { clipboardLinks, parseClipboard, linksFromHtml, linksFromText };
+// Puts text on the clipboard (the panel's "Copy" buttons). The text goes to the system tool as
+// an argument or on stdin, never through a shell. (`pasteboard` is only for testing.)
+const MAC_WRITE_SCRIPT = `
+ObjC.import('AppKit');
+function run(argv) {
+  const pb = argv[1] ? $.NSPasteboard.pasteboardWithName(argv[1]) : $.NSPasteboard.generalPasteboard;
+  pb.clearContents;
+  pb.setStringForType($(argv[0]), 'public.utf8-plain-text');
+  return 'ok';
+}`;
+const WINDOWS_WRITE_SCRIPT = "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $t = [Console]::In.ReadToEnd(); Set-Clipboard -Value $t";
+
+function writeClipboard(text, pasteboard) {
+  const value = String(text).slice(0, 200000);
+  return new Promise((resolve, reject) => {
+    let child;
+    if (process.platform === "win32") {
+      child = execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_WRITE_SCRIPT], { timeout: 10000, windowsHide: true }, (err) => (err ? reject(err) : resolve()));
+      child.stdin.end(value, "utf8");
+    } else if (process.platform === "darwin") {
+      child = execFile("/usr/bin/osascript", ["-l", "JavaScript", "-e", MAC_WRITE_SCRIPT, value, ...(pasteboard ? [pasteboard] : [])], { timeout: 10000 }, (err) => (err ? reject(err) : resolve()));
+    } else {
+      reject(new Error("copying isn't supported on this system"));
+    }
+  });
+}
+
+module.exports = { clipboardLinks, writeClipboard, parseClipboard, linksFromHtml, linksFromText };

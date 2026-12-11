@@ -1,7 +1,7 @@
 const ppro = require("premierepro");
 
 // Bump on every edit so the panel header shows the reload actually took.
-const BUILD = "b45";
+const BUILD = "b46";
 const HELPER_BASE = "http://localhost:8934";
 // The facecam section is sized to the whole webcam at full width, so none of
 // the webcam gets trimmed; gameplay gets the rest. The facecam never takes
@@ -28,7 +28,6 @@ const DIMENSIONS = [
   { label: "9x16", icon: "916", iw: 9, ih: 16, width: 1080, height: 1920, facecam: true },
   { label: "4x5", icon: "45", iw: 13, ih: 16, width: 1080, height: 1440, facecam: true },
   { label: "16x9", icon: "169", iw: 21, ih: 12, width: 1920, height: 1080, facecam: false },
-  { label: "3x4", icon: "34", iw: 14, ih: 18, width: 1080, height: 1440, facecam: true }, // drawn with the X logo
 ];
 
 const logEl = document.getElementById("log");
@@ -168,16 +167,25 @@ function releaseTextFocus() {
 }
 function onClick(node, handler) {
   if (isWindows) node.addEventListener("mouseenter", releaseTextFocus);
-  let lastFired = 0;
-  const fire = () => {
-    const now = Date.now();
-    if (now - lastFired < 400) return;
-    lastFired = now;
+  let pressFiredAt = 0; // when a mouse-down already ran the handler; its click must not run it again
+  const run = () => {
     if (node._enabled === false) return;
     handler();
   };
-  node.addEventListener("mousedown", fire);
-  node.addEventListener("click", fire);
+  node.addEventListener("mousedown", () => {
+    pressFiredAt = Date.now();
+    run();
+  });
+  node.addEventListener("click", () => {
+    // The click that ends a press whose mouse-down already ran the handler is skipped, however long
+    // the press lasted (a slow click used to run the handler twice). A click with no mouse-down
+    // before it (Premiere sometimes drops that one) still runs.
+    if (pressFiredAt && Date.now() - pressFiredAt < 10000) {
+      pressFiredAt = 0;
+      return;
+    }
+    run();
+  });
 }
 
 function sleep(ms) {
@@ -273,7 +281,7 @@ async function countExistingClips(project) {
 // ---- which project to build into ----
 // Premiere only calls one project "active", and with several open that isn't always the one
 // you're looking at. So the panel lists every open project, shows which one it will use, and
-// lets you pick. Everything (folders, clips, sequences, queueing) goes to that project.
+// lets you pick (in Settings). Everything (folders, clips, sequences, queueing) goes to that project.
 let chosenProjectKey = null; // the path of the project the user picked
 const projectKey = (p) => String((p && (p.path || p.name)) || "");
 
@@ -312,37 +320,11 @@ async function getTargetProject() {
   return (await resolveProject()).project;
 }
 
-const projectPickEl = document.getElementById("projectPick");
-let projectPickSignature = "";
-function showProjectPicker(list, target) {
-  const signature = list.map(projectKey).join("|") + "=>" + projectKey(target);
-  if (signature === projectPickSignature) return;
-  projectPickSignature = signature;
-  projectPickEl.textContent = "";
-  if (list.length < 2) {
-    projectPickEl.style.display = "none";
-    return;
-  }
-  projectPickEl.style.display = "block";
-  projectPickEl.appendChild(el("div", "pill-note", "Several projects are open. Build into:"));
-  const row = el("div", "chips");
-  for (const p of list) {
-    const chip = el("div", projectKey(p) === projectKey(target) ? "chip on" : "chip", p.name);
-    onClick(chip, () => {
-      chosenProjectKey = projectKey(p);
-      refreshStatus().catch(() => {});
-    });
-    row.appendChild(chip);
-  }
-  projectPickEl.appendChild(row);
-}
-
 async function refreshStatus() {
   const ping = await pingHelper();
   const helperUp = !!ping;
   const helperStale = !!(ping && ping.stale);
   const { project, list } = await resolveProject();
-  showProjectPicker(list, project);
   // The project the run will use, in small text on the button.
   const sub = document.getElementById("setupSub");
   if (sub) sub.textContent = project ? "Project: " + (project.name.length > 26 ? project.name.slice(0, 25) + "…" : project.name) : "No project open";
@@ -359,7 +341,7 @@ async function refreshStatus() {
   } else {
     setStatus("", "ok");
   }
-  return { helperUp, helperStale, project };
+  return { helperUp, helperStale, project, ping };
 }
 
 // A box normally holds one link, but pasting several at once (which a
@@ -768,84 +750,153 @@ function sequenceFpsFor(clips) {
   return rates.length ? Math.min(...rates) : null;
 }
 
-// A new sequence keeps the timecode display of Premiere's default preset (29.97 drop-frame), so
-// after the frame rate changes the timeline would count seconds at the wrong speed (a 20 s edit
-// reads as 40-50 s). The display format has to follow the frame rate. Premiere numbers its
-// timecode formats 100=24, 101=25, 102=29.97 drop, 103=29.97 non-drop, 104=30, 105=50,
-// 106=59.94 drop, 107=59.94 non-drop, 108=60 (the same numbers its project files use), and the
-// panel's named constants cover 23.976 / 25 / 29.97. The numbers are only used after the named
-// 29.97 constants confirm that numbering.
-const DISPLAY_CODES = { 24: 100, 25: 101, 29.97: 102, 30: 104, 50: 105, 59.94: 106, 60: 108 };
+// Fallback only (used when a sequence preset can't be used): a new sequence keeps the timecode display
+// of Premiere's default preset (29.97 drop-frame). A script may set only these named displays;
+// asking for any other (30, 50, 60 fps...) is refused with "Illegal Parameter type".
 async function matchTimecodeDisplay(settings, fps) {
   try {
     if (typeof settings.setVideoDisplayFormat !== "function") return;
     const T = (ppro.Constants && ppro.Constants.VideoDisplayFormatType) || {};
-    step("timecode display constants: " + JSON.stringify(T));
-    let before = null;
-    try {
-      before = typeof settings.getVideoDisplayFormat === "function" ? await settings.getVideoDisplayFormat() : null;
-    } catch (e) {
-      before = null;
-    }
-    let target = null;
-    if (fps === 23.976) target = T.FPS_23_976;
-    else if (fps === 25 && T.FPS_25 !== undefined) target = T.FPS_25;
-    else if (fps === 29.97) target = T.FPS_29_97;
-    else if (DISPLAY_CODES[fps] !== undefined && T.FPS_29_97 === 102 && T.FPS_29_97_NON_DROP === 103) target = DISPLAY_CODES[fps];
-    if (target === null || target === undefined) {
-      log(`Couldn't match the timecode display to ${fps} fps; set it in Sequence Settings > Video > Display Format if the timeline counts too fast.`, "warn", true);
-      return;
-    }
+    const target = fps === 23.976 ? T.FPS_23_976 : fps === 25 ? T.FPS_25 : fps === 29.97 ? T.FPS_29_97 : undefined;
+    if (target === undefined) return; // no named display for this rate
     await settings.setVideoDisplayFormat(target);
-    let after = null;
-    try {
-      after = typeof settings.getVideoDisplayFormat === "function" ? await settings.getVideoDisplayFormat() : null;
-    } catch (e) {
-      after = null;
-    }
-    log(`Timecode display set to match ${fps} fps (was ${before}, now ${after}).`);
   } catch (e) {
-    log(`Couldn't match the timecode display to the frame rate (${e && e.message ? e.message : e}).`, "warn", true);
+    step("timecode display not set: " + (e && e.message ? e.message : e));
   }
 }
 
-async function buildSequence(project, seq, fps) {
-  step("createSequence");
-  const sequence = await project.createSequence(seq.name);
-  step("sequence.getSettings");
-  const settings = await sequence.getSettings();
-  const rect = new ppro.RectF();
-  rect.width = seq.width;
-  rect.height = seq.height;
-  await settings.setVideoFrameRect(rect);
-  // Match the footage instead of Premiere's default preset (Premiere 26.2+; older builds keep the default).
-  if (fps && typeof settings.setVideoFrameRate === "function" && ppro.FrameRate && typeof ppro.FrameRate.createWithValue === "function") {
+// Frame rate as frames per second, from the several shapes Premiere has handed back.
+function rateToFps(rate) {
+  let value = Number(rate && (rate.value !== undefined ? rate.value : rate));
+  if (!Number.isFinite(value) || value <= 0) return null;
+  if (value > 1000) value = TICKS_PER_SECOND / value; // ticks per frame
+  else if (value < 1) value = 1 / value; // seconds per frame
+  return Math.round(value * 1000) / 1000;
+}
+
+// What Premiere says the new sequence is (for the details window and for checking the result).
+let lastSequenceDiag = null;
+async function readSequenceDiag(sequence, settings) {
+  const d = {};
+  try {
+    const r = await settings.getVideoFrameRect();
+    d.size = `${r.width}x${r.height}`;
+  } catch (e) {
+    // unreadable on this build
+  }
+  try {
+    d.fps = rateToFps(await settings.getVideoFrameRate());
+  } catch (e) {
+    // unreadable on this build
+  }
+  try {
+    let code = NaN;
+    if (typeof sequence.getSequenceVideoTimeDisplayFormat === "function") code = Number(await sequence.getSequenceVideoTimeDisplayFormat());
+    else if (typeof settings.getVideoDisplayFormat === "function") code = Number(await settings.getVideoDisplayFormat());
+    if (Number.isFinite(code)) d.timeDisplay = code; // anything else is left out rather than guessed at
+  } catch (e) {
+    // unreadable on this build
+  }
+  return d;
+}
+
+// Premiere's own timecode display code for each rate: the display a sequence of that rate should have.
+const TIME_DISPLAY_FOR_FPS = { 23.976: 110, 24: 100, 25: 101, 29.97: 102, 30: 104, 50: 105, 59.94: 106, 60: 108 };
+
+// A new sequence from a preset the helper wrote for this size and frame rate. The preset carries the
+// matching timecode display, so the time in the Program Monitor counts real seconds. Null when it
+// can't be done (the older way is used then).
+async function createSequenceFromPreset(project, seq, fps) {
+  if (!fps || typeof project.createSequenceWithPresetPath !== "function") return null;
+  let presetPath = "";
+  try {
+    const res = await fetch(HELPER_BASE + "/sequence-preset", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ width: seq.width, height: seq.height, fps }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.path) throw new Error(data.error || "no preset path");
+    presetPath = data.path;
+  } catch (e) {
+    step("sequence preset not made: " + (e && e.message ? e.message : e));
+    return null;
+  }
+  step("createSequenceWithPresetPath " + presetPath);
+  let sequence = null;
+  try {
+    sequence = await project.createSequenceWithPresetPath(seq.name, presetPath);
+  } catch (e) {
+    step("createSequenceWithPresetPath failed: " + (e && e.message ? e.message : e));
+    return null;
+  }
+  if (!sequence || typeof sequence.getSettings !== "function") {
+    // some builds answer true/false; find the new sequence by name
     try {
-      const rate = ppro.FrameRate.createWithValue(fps);
-      try {
-        rate.ticksPerFrame = ticksPerFrame(fps); // exact NTSC rates (23.976 etc.)
-      } catch (e) {
-        // read-only on this build; createWithValue's own rate is close enough
-      }
-      await settings.setVideoFrameRate(rate);
-      log(`Sequence frame rate set to ${fps} fps to match the footage.`);
-      await matchTimecodeDisplay(settings, fps);
+      const found = (await project.getSequences()).filter((q) => q.name === seq.name);
+      sequence = found.length ? found[found.length - 1] : null;
     } catch (e) {
-      log(`Couldn't set the sequence frame rate (${e && e.message ? e.message : e}); it uses Premiere's default.`, "warn", true);
+      sequence = null;
     }
   }
+  return sequence;
+}
 
-  let success = false;
-  project.lockedAccess(() => {
-    success = project.executeTransaction((compound) => {
-      compound.addAction(sequence.createSetSettingsAction(settings));
-    }, `Clip-n-Ship: set sequence to ${seq.width}x${seq.height}`);
-  });
-  if (!success) throw new Error(`Couldn't set the sequence to ${seq.width}x${seq.height}`);
+async function buildSequence(project, seq, fps) {
+  let sequence = await createSequenceFromPreset(project, seq, fps);
+  const viaPreset = !!sequence;
+  if (!sequence) {
+    step("createSequence");
+    sequence = await project.createSequence(seq.name);
+  }
+  step("sequence.getSettings");
+  const settings = await sequence.getSettings();
+  let before = viaPreset ? await readSequenceDiag(sequence, settings) : null;
+  const sizeOk = before && before.size === `${seq.width}x${seq.height}`;
+  const rateOk = before && fps && before.fps && Math.abs(before.fps - fps) < 0.01;
+
+  if (!(viaPreset && sizeOk && (rateOk || !fps))) {
+    // The older way: Premiere's default preset, then the size and frame rate changed.
+    if (viaPreset && before && before.size) log(`The preset sequence wasn't ${seq.width}x${seq.height}${fps ? " at " + fps + " fps" : ""} as asked; adjusting it.`, "warn");
+    const rect = new ppro.RectF();
+    rect.width = seq.width;
+    rect.height = seq.height;
+    await settings.setVideoFrameRect(rect);
+    // Match the footage instead of Premiere's default preset (Premiere 26.2+; older builds keep the default).
+    if (fps && !rateOk && typeof settings.setVideoFrameRate === "function" && ppro.FrameRate && typeof ppro.FrameRate.createWithValue === "function") {
+      try {
+        const rate = ppro.FrameRate.createWithValue(fps);
+        try {
+          rate.ticksPerFrame = ticksPerFrame(fps); // exact NTSC rates (23.976 etc.)
+        } catch (e) {
+          // read-only on this build; createWithValue's own rate is close enough
+        }
+        await settings.setVideoFrameRate(rate);
+        log(`Sequence frame rate set to ${fps} fps to match the footage.`);
+        await matchTimecodeDisplay(settings, fps);
+      } catch (e) {
+        log(`Couldn't set the sequence frame rate (${e && e.message ? e.message : e}); it uses Premiere's default.`, "warn", true);
+      }
+    }
+    let success = false;
+    project.lockedAccess(() => {
+      success = project.executeTransaction((compound) => {
+        compound.addAction(sequence.createSetSettingsAction(settings));
+      }, `Clip-n-Ship: set sequence to ${seq.width}x${seq.height}`);
+    });
+    if (!success) throw new Error(`Couldn't set the sequence to ${seq.width}x${seq.height}`);
+  } else {
+    log(`Sequence made at ${seq.width}x${seq.height}, ${fps} fps, with the matching timecode display.`);
+  }
 
   step("setActiveSequence");
   await project.setActiveSequence(sequence);
-  step("sequence ready");
+  const after = await readSequenceDiag(sequence, settings);
+  lastSequenceDiag = { ...after, via: viaPreset ? "from a frame-rate preset" : "from Premiere's default preset, then changed", timeDisplayWanted: fps ? TIME_DISPLAY_FOR_FPS[fps] : undefined, labels: {} };
+  if (fps && after.timeDisplay !== undefined && TIME_DISPLAY_FOR_FPS[fps] !== undefined && after.timeDisplay !== TIME_DISPLAY_FOR_FPS[fps]) {
+    log(`The timeline's timecode display isn't set to ${fps} fps, so the time shown may run fast or slow. Fix: Sequence > Sequence Settings > Video > Display Format.`, "warn", true);
+  }
+  step("sequence ready: " + JSON.stringify(lastSequenceDiag));
   return sequence;
 }
 
@@ -1019,7 +1070,38 @@ async function prepareProjectFolders(project, projectDir, clearFolders) {
   }
 }
 
-async function buildProject(project, manifest, seq, clearFirst) {
+// Color labels: when a sequence holds clips from more than one streamer, each streamer gets a label
+// color (every clip and pill of theirs shares it), so the timeline reads at a glance. Premiere's
+// 16 label colors, in an order that keeps neighbors easy to tell apart. The names are Premiere's
+// defaults; a project may have renamed them.
+const LABEL_NAMES = ["Violet", "Iris", "Caribbean", "Lavender", "Cerulean", "Forest", "Rose", "Mango", "Purple", "Blue", "Teal", "Magenta", "Tan", "Green", "Brown", "Yellow"];
+const LABEL_ORDER = [6, 4, 7, 5, 11, 15, 1, 2, 14, 8, 10, 13, 0, 3, 9, 12];
+const streamerLabels = new Map(); // lowercase streamer -> label index; kept for the whole session so a streamer keeps their color
+
+function labelFor(key) {
+  if (!streamerLabels.has(key)) {
+    const used = new Set(streamerLabels.values());
+    const free = LABEL_ORDER.find((i) => !used.has(i));
+    streamerLabels.set(key, free !== undefined ? free : LABEL_ORDER[streamerLabels.size % LABEL_ORDER.length]);
+  }
+  return streamerLabels.get(key);
+}
+
+// Sets the label color of a project item (the footage or a pill). The timeline clips made from it follow.
+async function setItemLabel(project, item, index) {
+  if (!item || typeof item.createSetColorLabelAction !== "function") return false;
+  let ok = false;
+  project.lockedAccess(() => {
+    ok = project.executeTransaction((compound) => {
+      compound.addAction(item.createSetColorLabelAction(index));
+    }, "Clip-n-Ship: color label");
+  });
+  return !!ok;
+}
+
+const streamerKeyOf = (clip) => String(clip.displayName || clip.channelName || clip.streamer || "").toLowerCase();
+
+async function buildProject(project, manifest, seq, clearFirst, onProgress) {
   const entries = new Map();
   for (const c of manifest.clips) {
     entries.set(c, {
@@ -1028,6 +1110,7 @@ async function buildProject(project, manifest, seq, clearFirst) {
       captions: false,
       pill: null,
       flags: c.failed ? [{ level: "err", text: shortError(c.error) }] : [],
+      diag: clipDiagText(c),
     });
   }
   const finish = () => manifest.clips.map((c) => entries.get(c));
@@ -1088,8 +1171,22 @@ async function buildProject(project, manifest, seq, clearFirst) {
   log(`Creating sequence "${seq.name}" at ${seq.width}x${seq.height}…`);
   const sequence = await buildSequence(project, seq, sequenceFpsFor(okClips));
 
+  // Color labels apply only when this sequence has more than one streamer.
+  const multiStreamer = new Set(okClips.map(streamerKeyOf).filter(Boolean)).size > 1;
+  let labelFailures = 0;
+  const labelPill = async (pillItem, key) => {
+    if (!multiStreamer || !pillItem || !key) return;
+    try {
+      if (!(await setItemLabel(project, pillItem, labelFor(key)))) labelFailures++;
+    } catch (e) {
+      labelFailures++;
+    }
+  };
+
   let t = 0;
+  let clipNumber = 0;
   for (const clip of okClips) {
+    onProgress && onProgress(clipNumber++, okClips.length);
     if (stopRequested) {
       log("Stopped — the clips placed so far are in the sequence.", "warn", true);
       return finish();
@@ -1103,6 +1200,16 @@ async function buildProject(project, manifest, seq, clearFirst) {
       continue;
     }
     const clipName = basename(clip.filePath).replace(/\.[^.]+$/, "");
+    const streamerKey = streamerKeyOf(clip);
+    if (multiStreamer && streamerKey) {
+      step("color label for " + streamerKey);
+      try {
+        if (await setItemLabel(project, projectItem, labelFor(streamerKey))) lastSequenceDiag.labels[clip.displayName || streamerKey] = labelFor(streamerKey);
+        else labelFailures++;
+      } catch (e) {
+        labelFailures++;
+      }
+    }
     const wantsFacecam = seq.facecam && !seq.blurBackground;
     const hasFacecam = wantsFacecam && !!(clip.facecam && clip.facecam.found && clip.srcWidth && clip.srcHeight);
     // Vertical sequences: blurred background when asked for, and also as the fallback when no facecam turned up.
@@ -1120,6 +1227,13 @@ async function buildProject(project, manifest, seq, clearFirst) {
     } else if (hasFacecam || useBlur) {
       try {
         gameplaySource = await createVideoOnlyCopy(project, [sourceBin, root], projectItem, `${clipName} (video only)`);
+        if (multiStreamer && streamerKey) {
+          try {
+            await setItemLabel(project, gameplaySource, labelFor(streamerKey));
+          } catch (e) {
+            labelFailures++;
+          }
+        }
       } catch (e) {
         log(`Couldn't make a video-only copy of ${clipName} (${e && e.message ? e.message : e}) — delete its gameplay audio on A2 by hand.`, "warn");
         gameplaySource = projectItem;
@@ -1251,6 +1365,7 @@ async function buildProject(project, manifest, seq, clearFirst) {
         log(`Couldn't find ${clip.pill.name}'s pill in the project to place it.`, "warn");
         flag("warn", "Pill not placed");
       } else {
+        await labelPill(pillItem, streamerKey);
         try {
           await placePill(project, sequence, pillItem, t, 2);
           E.pill = "/" + clip.pill.name;
@@ -1269,6 +1384,7 @@ async function buildProject(project, manifest, seq, clearFirst) {
         flag("warn", `${extra.name} pill not placed`);
         continue;
       }
+      await labelPill(extraItem, String(extra.login || extra.name || "").toLowerCase());
       try {
         await placePill(project, sequence, extraItem, t, extraTrack++);
         E.pillCount = (E.pillCount || 0) + 1;
@@ -1281,6 +1397,13 @@ async function buildProject(project, manifest, seq, clearFirst) {
     t += clip.durationSeconds || 0;
   }
 
+  if (multiStreamer) {
+    if (labelFailures) {
+      lastSequenceDiag.labelNote = `${labelFailures} item(s) couldn't be labeled (this version of Premiere may not allow it)`;
+      log("Some color labels couldn't be set, so the streamers aren't fully color coded.", "warn", true);
+    }
+  }
+  onProgress && onProgress(okClips.length, okClips.length);
   log(`Finished "${seq.name}".`, "ok");
   return finish();
 }
@@ -1300,19 +1423,109 @@ function formatDuration(ms) {
   return m ? `${m}m ${total % 60}s` : `${total}s`;
 }
 
-// status: { running: { index, total, name, phase } } while working, { elapsedMs, stopped } when finished.
+// ---- progress bar, "Complete" line and the details window ----
+
+const progressEl = document.getElementById("progress");
+const barFill = document.getElementById("barFill");
+const progressText = document.getElementById("progressText");
+const doneLine = document.getElementById("doneLine");
+let detailsOpen = false;
+let doneBase = "";
+let runMeta = { project: "", helper: "", sequences: 0 };
+let okNotes = []; // plain "this worked" lines for the details window
+let lastRunText = ""; // the finished run as plain text (also sent with an issue report)
+
+// A bar, filled to `fraction` (0-1), with a line or two of text under it.
+function setProgress(fraction, text) {
+  const pct = Math.max(2, Math.min(100, Math.round(fraction * 100)));
+  barFill.style.width = pct + "%";
+  progressText.textContent = "";
+  for (const line of String(text || "").split("\n")) progressText.appendChild(el("div", "", line));
+  progressEl.style.display = "block";
+}
+function hideProgress() {
+  progressEl.style.display = "none";
+}
+function paintDoneLine() {
+  doneLine.textContent = doneBase + "  " + (detailsOpen ? "Hide details ⬆" : "Show details ⬇");
+}
+function setDetailsOpen(open) {
+  detailsOpen = open;
+  reportEl.style.display = open ? "block" : "none";
+  if (doneBase) paintDoneLine();
+}
+function showDoneLine(level, text) {
+  doneBase = (level === "err" ? ICON.err : level === "warn" ? ICON.warn : ICON.ok) + " " + text;
+  doneLine.className = "done-line " + level;
+  doneLine.style.display = "block";
+  paintDoneLine();
+}
+onClick(doneLine, () => setDetailsOpen(!detailsOpen));
+
+const TIME_DISPLAY_NAMES = { 100: "24 fps", 101: "25 fps", 102: "29.97 fps drop-frame", 103: "29.97 fps non-drop", 104: "30 fps", 105: "50 fps", 106: "59.94 fps drop-frame", 107: "59.94 fps non-drop", 108: "60 fps", 109: "frames", 110: "23.976 fps" };
+
+function clipDiagText(c) {
+  const parts = [c.filePath ? basename(c.filePath) : shortLink(c.url || "")];
+  if (c.failed) return parts[0] + ": failed - " + (c.error || "unknown error");
+  parts.push(`${c.srcWidth || "?"}x${c.srcHeight || "?"} at ${c.fps || "?"} fps, ${c.durationSeconds ? c.durationSeconds.toFixed(1) + "s" : "length unknown"}`);
+  if (c.facecam) {
+    if (c.facecam.found) {
+      const edges = c.facecam.edges ? " edges " + Object.entries(c.facecam.edges).map(([k, v]) => k[0] + ":" + v).join(" ") : "";
+      parts.push(`facecam found (confidence ${c.facecam.confidence}${edges})`);
+    } else parts.push(`no facecam (${c.facecam.reason || (c.facecam.skipped ? "not searched" : "none seen")})`);
+  }
+  if (c.captions && c.captions.found) parts.push(`captions cropped from ${Number(c.captions.topY).toFixed(3)} (${c.captions.frames} frames)`);
+  if (c.pill) parts.push(c.pill.failed ? "pill FAILED: " + c.pill.error : `pill ${c.pill.name}${c.pill.cached ? " (reused)" : ""}`);
+  return parts.join(" | ");
+}
+
+// The details a person would want to send along when something goes wrong.
+function diagnosticLines(sections, status) {
+  const lines = [];
+  lines.push(`Clip-n-Shipper ${PANEL_VERSION ? "v" + PANEL_VERSION : ""} (build ${BUILD}) on ${isWindows ? "Windows" : "Mac"}, Premiere ${premiereVersion || "version unknown"}, helper ${runMeta.helper ? "v" + runMeta.helper : "version unknown"}`);
+  if (runMeta.project) lines.push(`Project: ${runMeta.project}`);
+  if (status && status.elapsedMs !== undefined) lines.push(`${status.stopped ? "Stopped after" : "Took"} ${formatDuration(status.elapsedMs)}`);
+  for (const sec of sections) {
+    const d = sec.diag || {};
+    lines.push(`Sequence "${sec.name}" ${sec.width}x${sec.height}` + (d.fps ? `, ${d.fps} fps` : "") + (d.timeDisplay !== undefined ? `, timecode display ${d.timeDisplay}${TIME_DISPLAY_NAMES[d.timeDisplay] ? " (" + TIME_DISPLAY_NAMES[d.timeDisplay] + ")" : ""}` : "") + (d.via ? `, made ${d.via}` : "") + (sec.seconds ? `, ${formatDuration(sec.seconds * 1000)}` : ""));
+    if (d.timeDisplayWanted !== undefined && d.timeDisplay !== d.timeDisplayWanted) lines.push(`  timecode display was expected to be ${d.timeDisplayWanted}`);
+    if (d.labels && Object.keys(d.labels).length) lines.push("  color labels: " + Object.entries(d.labels).map(([k, v]) => `${k}=${LABEL_NAMES[v] || v}`).join(", "));
+    if (d.labelNote) lines.push("  color labels: " + d.labelNote);
+    for (const c of sec.clips) if (c.diag) lines.push("  " + c.diag);
+  }
+  return lines;
+}
+
+async function copyToClipboard(text) {
+  const res = await fetch(HELPER_BASE + "/clipboard-write", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Clip-N-Shipper": "panel" },
+    body: JSON.stringify({ text }),
+  });
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || "couldn't copy");
+}
+
+// Everything above, the notices, the helper's own checks and the recent activity, as text.
+async function fullDiagnosticText() {
+  let text = lastRunText || "(no run yet)";
+  text += "\n\n--- Recent activity ---\n" + logLines.slice(-60).join("\n");
+  try {
+    const res = await fetch(HELPER_BASE + "/health");
+    const data = await res.json();
+    text += "\n\n--- Helper checks ---\n" + data.rows.map((r) => `${r.level.toUpperCase()} ${r.label}: ${r.detail}`).join("\n");
+  } catch (e) {
+    text += "\n\n--- Helper checks ---\n(the helper couldn't be reached)";
+  }
+  return text;
+}
+
+// The finished run, in the details window (hidden until "Show details" is clicked).
+// status: { elapsedMs, stopped }.
 function renderReport(sections, status) {
   reportEl.textContent = "";
-  const reportWidth = (document.body && document.body.clientWidth) || 380;
-  for (const n of notices) reportEl.appendChild(el("div", "rep-line " + n.level, `${ICON[n.level]} ${n.text}`));
-  if (status && status.running) {
-    // The name of a long sequence breaks onto more lines after underscores.
-    const r = status.running;
-    reportEl.appendChild(el("div", "rep-title info", `⏳ Working on sequence ${r.index} of ${r.total}`));
-    if (r.name) for (const line of wrapLines(r.name, charsAcross(reportWidth - 56, 12, 0.72))) reportEl.appendChild(el("div", "rep-title info", line));
-    if (r.phase) reportEl.appendChild(el("div", "rep-title info", `— ${r.phase}`));
-  }
   const panelWidth = (document.body && document.body.clientWidth) || 380;
+  for (const n of notices) reportEl.appendChild(el("div", "rep-line " + n.level, `${ICON[n.level]} ${n.text}`));
+  for (const t of okNotes) reportEl.appendChild(el("div", "rep-line ok", `${ICON.ok} ${t}`));
   let clips = 0;
   let needLook = 0;
   let failed = 0;
@@ -1324,12 +1537,9 @@ function renderReport(sections, status) {
       else if (level === "warn") needLook++;
     }
   }
-  const running = status && status.running;
-  let summary = `${clips} clip${clips === 1 ? "" : "s"}` + (failed ? ` · ${failed} failed` : "") + (needLook ? ` · ${needLook} to check` : "") + (!failed && !needLook && !running ? " · all good" : "");
-  if (running) summary += " so far";
+  let summary = `${clips} clip${clips === 1 ? "" : "s"}` + (failed ? ` · ${failed} failed` : "") + (needLook ? ` · ${needLook} to check` : "") + (!failed && !needLook ? " · all good" : "");
   if (status && status.elapsedMs !== undefined) summary += ` · ${status.stopped ? "stopped after" : "took"} ${formatDuration(status.elapsedMs)}`;
   if (sections.length) reportEl.appendChild(el("div", "rep-title " + (failed ? "err" : needLook ? "warn" : "ok"), summary));
-  reportEl.style.display = "block";
 
   for (const sec of sections) {
     const sectionLevel = worstLevel([...sec.clips.flatMap((c) => c.flags), ...(sec.flags || [])]);
@@ -1351,13 +1561,67 @@ function renderReport(sections, status) {
       for (const f of c.flags) reportEl.appendChild(el("div", "rep-sub " + f.level, `${ICON[f.level]} ${f.text}`));
     }
   }
-  reportEl.style.display = "block";
+
+  // Details for support: what to send along if something went wrong.
+  const diag = diagnosticLines(sections, status);
+  lastRunText = [...notices.map((n) => `${n.level.toUpperCase()}: ${n.text}`), ...okNotes, ...diag].join("\n");
+  reportEl.appendChild(el("div", "rep-head", "Details for support"));
+  for (const line of diag) reportEl.appendChild(el("div", "rep-diag", line));
+  const copyBtn = el("div", "btn", "Copy details");
+  copyBtn.style.marginTop = "8px";
+  onClick(copyBtn, async () => {
+    try {
+      await copyToClipboard(await fullDiagnosticText());
+      copyBtn.textContent = "Copied ✓";
+    } catch (e) {
+      copyBtn.textContent = "Couldn't copy";
+    }
+    setTimeout(() => (copyBtn.textContent = "Copy details"), 2500);
+  });
+  reportEl.appendChild(copyBtn);
+}
+
+// Replaces the progress bar with the "Complete" line.
+function finishRun(sections, status, outcome) {
+  hideProgress();
+  let clips = 0;
+  let needLook = 0;
+  let failed = 0;
+  for (const sec of sections) {
+    for (const c of sec.clips) {
+      clips++;
+      const level = worstLevel(c.flags);
+      if (level === "err") failed++;
+      else if (level === "warn") needLook++;
+    }
+  }
+  const hasError = notices.some((n) => n.level === "err");
+  let level = "ok";
+  let text = "Complete.";
+  if (outcome && outcome.level === "err") {
+    level = "err";
+    text = outcome.text;
+  } else if (status.stopped) {
+    level = "warn";
+    text = "Stopped.";
+  } else if (failed || hasError) {
+    level = "err";
+    text = failed ? `Complete, but ${failed} clip${failed === 1 ? "" : "s"} failed.` : "Complete, with errors.";
+  } else if (needLook) {
+    level = "warn";
+    text = `Complete. ${needLook} to check.`;
+  } else if (outcome && outcome.text) {
+    level = outcome.level || "ok";
+    text = outcome.text;
+  }
+  showDoneLine(level, text);
 }
 
 // ---- wiring ----
 
 // ---- sequence cards ----
 
+let defaultDim = DIMENSIONS[0]; // the size a new sequence starts with (Settings can change it)
 const cards = []; // one per sequence: { card, title, removeLink, nameInput, dim, chips, rowsEl, rows }
 
 function renumberCards() {
@@ -1832,6 +2096,45 @@ function refreshPillRows() {
   });
 }
 
+// Right after a link is pasted: is it a real clip / a post with a video?
+// The shape of the link is checked instantly; the helper then confirms with
+// Twitch (fast) or, for Twitter posts, with a short background check that
+// never blocks the panel. If the helper can't tell, the link is left alone.
+const INVALID_LINK = "⚠️ Not a valid video link";
+const urlChecks = new Map(); // link -> result from the helper
+function showUrlNote(entry, text, level) {
+  entry.urlNote.textContent = text;
+  entry.urlNote.className = "url-note " + (level || "");
+  entry.urlNote.style.display = text ? "block" : "none";
+}
+
+async function validateRow(entry) {
+  const stamp = (entry.checkStamp = (entry.checkStamp || 0) + 1);
+  const raw = entry.input.value.trim();
+  if (!raw) return showUrlNote(entry, "");
+  const links = splitLinks(entry.input.value);
+  if (!links.length || links.some((l) => !isClipUrl(l))) {
+    return showUrlNote(entry, INVALID_LINK, "err");
+  }
+  for (const link of links.slice(0, 3)) {
+    let result = urlChecks.get(link);
+    if (!result) {
+      if (linkKind(link).type === "x") showUrlNote(entry, "Checking the post for video…", "info");
+      if (linkKind(link).type === "youtube") showUrlNote(entry, "Checking the video…", "info");
+      try {
+        const res = await fetch(HELPER_BASE + "/check-url?url=" + encodeURIComponent(link));
+        result = res.ok ? await res.json() : { ok: true, unchecked: true };
+      } catch (e) {
+        result = { ok: true, unchecked: true }; // helper not reachable: the shape check passed, so leave it
+      }
+      if (!result.unchecked) urlChecks.set(link, result);
+      if (stamp !== entry.checkStamp) return; // the box changed while we were checking
+    }
+    if (!result.ok) return showUrlNote(entry, INVALID_LINK, "err");
+  }
+  showUrlNote(entry, "");
+}
+
 // A pasted list becomes one row per clip, all in this sequence. A list copied from a spreadsheet
 // only puts words like "LINK" in the box, so the helper reads the addresses hidden behind them
 // from the clipboard. Plain addresses pasted together work even without that.
@@ -1950,13 +2253,8 @@ function addClipRow(c) {
   refreshPillRows();
 }
 
-function refreshCardNote(c) {
-  c.note.textContent = c.dim.facecam ? "" : "Plain stringout — clips back to back, no facecam split.";
-  c.note.style.display = c.note.textContent ? "block" : "none";
-}
-
 function addSequenceCard() {
-  const c = { dim: DIMENSIONS[0], chips: [], rows: [], titleText: "", customName: false, renaming: false };
+  const c = { dim: defaultDim, chips: [], rows: [], titleText: "", customName: false, renaming: false };
   c.card = el("div", "card");
 
   // Header: the sequence's name (click to rename) and its size, on a lighter band.
@@ -2015,7 +2313,6 @@ function addSequenceCard() {
     onClick(chip, () => {
       c.dim = dim;
       paintSizeChips();
-      refreshCardNote(c);
     });
     chip.addEventListener("mouseenter", () => {
       chip.iconEl.style.display = "none";
@@ -2029,10 +2326,8 @@ function addSequenceCard() {
     chipsEl.appendChild(chip);
   });
   head.appendChild(chipsEl);
+  c.paintSizeChips = paintSizeChips;
   paintSizeChips();
-  c.note = el("div", "note");
-  head.appendChild(c.note);
-  refreshCardNote(c);
   c.card.appendChild(head);
 
   // Body: the clips.
@@ -2144,19 +2439,31 @@ async function onSetupClick() {
   const startedAt = Date.now();
   let reportSections = [];
   notices.length = 0;
-  reportEl.style.display = "none";
+  okNotes = [];
+  runMeta = { project: "", helper: "", sequences: 0 };
+  setDetailsOpen(false);
+  doneBase = "";
+  doneLine.style.display = "none";
+  setProgress(0.02, "Starting…");
+  let outcome = null; // { level, text } when the run ends early
+  const fail = (text, doneText) => {
+    log(text, "err");
+    outcome = { level: "err", text: doneText || "Couldn't start." };
+  };
   try {
-    const { helperUp, helperStale, project } = await refreshStatus();
+    const { helperUp, helperStale, project, ping } = await refreshStatus();
+    runMeta.helper = (ping && ping.version) || "";
+    runMeta.project = (project && project.name) || "";
     if (!helperUp) {
-      log("The helper is not running. Restart your computer, or run the Clip-n-Shipper installer again. It starts the helper for you.", "err");
+      fail("The helper is not running. Restart your computer, or run the Clip-n-Shipper installer again. It starts the helper for you.");
       return;
     }
     if (helperStale) {
-      log("The helper was changed while it was running. Restart your computer, or run the Clip-n-Shipper installer again, then retry.", "err");
+      fail("The helper was changed while it was running. Restart your computer, or run the Clip-n-Shipper installer again, then retry.");
       return;
     }
     if (!project) {
-      log("Open a Premiere project first.", "err");
+      fail("Open a Premiere project first.");
       return;
     }
 
@@ -2175,6 +2482,7 @@ async function onSetupClick() {
     if (lengthProblems.length) {
       for (const text of lengthProblems) log(text, "warn", true);
       log("Nothing was started. Fix the length and run it again.", "warn", true);
+      outcome = { level: "warn", text: "Nothing was started." };
       return;
     }
 
@@ -2202,67 +2510,73 @@ async function onSetupClick() {
     if (!plan.length && collectSequences().every((q) => q.blank)) {
       // Nothing was entered: just get the project ready (folders, sounds, overlays, subtitle style).
       stopRequested = false;
-      if (clearMode) {
-        log("Clearing the project…");
-        await clearProject(project);
-      }
+      setProgress(0.3, "Setting up the project folders and shared files…");
       log("No links entered, so just setting up the project folders and shared files…");
-      const ready = await prepareProjectFolders(project, dirname(project.path), clearMode);
-      if (ready) log("Done. The project has its folders, sound effects, overlays and subtitle style. Paste links any time to add clips.", "ok");
-      else log("Couldn't finish setting up the folders. See the note above.", "err");
+      const ready = await prepareProjectFolders(project, dirname(project.path), false);
+      if (ready) {
+        okNotes.push("The project has its folders, sound effects, overlays and subtitle style. Paste links any time to add clips.");
+        outcome = { level: "ok", text: "Complete." };
+      } else {
+        outcome = { level: "err", text: "Couldn't finish setting up the folders." };
+      }
       return;
     }
     if (!plan.length) {
-      log("Paste at least one Twitch clip or X post link first (twitch.tv/<channel>/clip/<name> or x.com/<user>/status/<id>).", "err");
+      fail("Paste at least one Twitch clip or X post link first (twitch.tv/<channel>/clip/<name> or x.com/<user>/status/<id>).", "Nothing to set up.");
       return;
     }
 
     const projectDir = dirname(project.path);
+    runMeta.sequences = plan.length;
     stopRequested = false;
     setEnabled(stopBtn, true);
 
-    // Streamers who already got a pill in an earlier sequence: one pill per streamer, first sequence wins.
     extraAudioRemovalBroken = false;
     reportSections = [];
-    // Numbering for "<Streamer> <n>" names: from the project when adding to it, fresh when clearing.
-    let nameCounts = clearMode ? {} : await countExistingClips(project);
-    reportEl.style.display = "none";
-    const pilledLogins = [];
-    const showWorking = (i, name, phase) => {
-      spinnerNote = plan.length > 1 ? ` (${i}/${plan.length})` : "";
-      renderReport(reportSections, { running: { index: i, total: plan.length, name, phase } });
+    // Numbering for "<Streamer> <n>" names carries on from the project's footage bin.
+    let nameCounts = await countExistingClips(project);
+    const pilledLogins = []; // streamers who already got a pill in an earlier sequence: one pill per streamer, first sequence wins
+    const N = plan.length;
+    // The bar: each sequence is an equal share. Within one, downloading is the first 60% and building in Premiere the rest.
+    let seqIndex = 0;
+    let seqName = "";
+    const report = (within, phase) => {
+      spinnerNote = N > 1 ? ` (${seqIndex + 1}/${N})` : "";
+      const name = seqName.length > 36 ? seqName.slice(0, 35) + "…" : seqName;
+      setProgress((seqIndex + within) / N, (N > 1 ? `Sequence ${seqIndex + 1} of ${N}: ${name}\n` : "") + phase);
     };
-    // "Clear entire project first": empty the Premiere project now, and the helper
-    // empties the clip and pill folders on disk before it downloads anything.
-    const clearFirst = clearMode;
-    let clearFoldersPending = clearFirst; // the first real job empties the clip and pill folders on disk
-    if (clearFirst) {
-      log("Clearing the project…");
-      await clearProject(project);
-    }
     // Folders first (project bins and disk folders, plus the shared sounds and templates), so other
     // media can be added by hand while the clips download.
-    if (await prepareProjectFolders(project, projectDir, clearFoldersPending)) clearFoldersPending = false;
+    report(0, "Setting up folders…");
+    await prepareProjectFolders(project, projectDir, false);
     for (let i = 0; i < plan.length; i++) {
       const seq = plan[i];
+      seqIndex = i;
+      seqName = seq.name;
+      const seqStarted = Date.now();
       if (plan.length > 1) log(`— Sequence ${i + 1} of ${plan.length}: "${seq.name}" (${seq.width}×${seq.height}) —`);
-      showWorking(i + 1, seq.name, seq.emptyOnly ? "creating the empty sequence" : "downloading and checking clips");
       if (seq.emptyOnly) {
+        report(0.5, "Creating the empty sequence…");
         log(`Creating empty sequence "${seq.name}"…`);
         const flags = [];
+        let diag = null;
         try {
           await buildSequence(project, seq);
+          diag = lastSequenceDiag;
         } catch (e) {
           flags.push({ level: "err", text: "Couldn't create it" });
         }
-        reportSections.push({ name: seq.name, width: seq.width, height: seq.height, clips: [], empty: true, flags });
-        renderReport(reportSections);
+        reportSections.push({ name: seq.name, width: seq.width, height: seq.height, clips: [], empty: true, flags, diag, seconds: (Date.now() - seqStarted) / 1000 });
         continue;
       }
+      report(0, "Downloading and checking clips…");
       log(`Sending ${seq.clips.length} link(s) to the helper…`);
-      activeJobId = await startJob(seq.clips, projectDir, seq.facecam && !seq.blurBackground, pilledLogins, clearFoldersPending, seq.facecam, nameCounts);
-      clearFoldersPending = false;
-      const manifest = await pollJob(activeJobId, (line) => log(line));
+      activeJobId = await startJob(seq.clips, projectDir, seq.facecam && !seq.blurBackground, pilledLogins, false, seq.facecam, nameCounts);
+      const manifest = await pollJob(activeJobId, (line) => {
+        log(line);
+        const m = /^Clip (\d+)\/(\d+):/.exec(line);
+        if (m) report((0.6 * (Number(m[1]) - 1)) / Number(m[2]), `Downloading clip ${m[1]} of ${m[2]}…`);
+      });
       if (!manifest) {
         log("Stopped.", "warn", true);
         return;
@@ -2272,19 +2586,19 @@ async function onSetupClick() {
         if (clip.pill && !clip.pill.failed && clip.pill.login) pilledLogins.push(clip.pill.login);
         for (const extra of clip.extraPills || []) if (extra.login) pilledLogins.push(extra.login);
       }
-      showWorking(i + 1, seq.name, "building it in Premiere");
-      const clipReports = await buildProject(project, manifest, seq, false);
-      reportSections.push({ name: seq.name, width: seq.width, height: seq.height, clips: clipReports || [] });
-      renderReport(reportSections);
+      report(0.6, "Building it in Premiere…");
+      const clipReports = await buildProject(project, manifest, seq, false, (k, total) => report(0.6 + (0.4 * k) / total, `Building it in Premiere (clip ${Math.min(k + 1, total)} of ${total})…`));
+      reportSections.push({ name: seq.name, width: seq.width, height: seq.height, clips: clipReports || [], diag: lastSequenceDiag, seconds: (Date.now() - seqStarted) / 1000 });
       if (stopRequested) return;
     }
     log(`Done in ${formatDuration(Date.now() - startedAt)}. Take a look and nudge any crops that need it.`, "ok");
   } catch (e) {
     log("Error: " + e.message, "err");
+    outcome = { level: "err", text: "Stopped by an error." };
   } finally {
-    // Final readout: the results so far, and how long it all took.
-    if (reportSections.length) renderReport(reportSections, { elapsedMs: Date.now() - startedAt, stopped: stopRequested });
-    else if (notices.length) renderReport([], {});
+    const status = { elapsedMs: Date.now() - startedAt, stopped: stopRequested && !outcome };
+    renderReport(reportSections, status);
+    finishRun(reportSections, status, outcome);
     spinnerNote = "";
     activeJobId = null;
     setEnabled(stopBtn, false);
@@ -2435,7 +2749,7 @@ onClick(document.getElementById("reportSend"), async () => {
   try {
     let description = text;
     if (reportIncludeEl.checked) {
-      const lastRun = reportEl.textContent ? reportEl.textContent.trim().slice(0, 1500) : "(no run yet)";
+      const lastRun = (lastRunText || reportEl.textContent || "(no run yet)").trim().slice(0, 3500);
       const health = lastHealth.length ? lastHealth.map((r) => `${r.level.toUpperCase()} ${r.label}: ${r.detail}`).join("\n") : "(health check not run)";
       description += `\n\n--- Last run's results ---\n${lastRun}\n\n--- Last health check ---\n${health}\n\n--- Recent activity ---\n${logLines.slice(-25).join("\n")}`;
     }
@@ -2473,21 +2787,6 @@ onClick(stopBtn, onStopClick);
 addSeqBtn.appendChild(iconImg("icons/sequence.png"));
 addSeqBtn.appendChild(el("div", "btn-label", "Add new sequence"));
 onClick(addSeqBtn, addSequenceCard);
-// "Add to current project" (default) or "Clear entire project first": two buttons, one always selected.
-let clearMode = false;
-const modeAddBtn = el("div", "chip", "Add to Project");
-const modeClearBtn = el("div", "chip", "Clear Project");
-function setClearMode(clear) {
-  clearMode = clear;
-  modeAddBtn.className = clear ? "chip" : "chip on";
-  modeClearBtn.className = clear ? "chip on" : "chip";
-}
-onClick(modeAddBtn, () => setClearMode(false));
-onClick(modeClearBtn, () => setClearMode(true));
-document.getElementById("modeRow").appendChild(modeAddBtn);
-document.getElementById("modeRow").appendChild(modeClearBtn);
-setClearMode(false);
-
 // Queue sequences to Media Encoder, each pointed at the project's "05 Renders"
 // folder and using the standard H.264 preset ("Match Source - High bitrate").
 // By default only the current sequence is queued; the ▾ button lists every
@@ -2570,7 +2869,10 @@ function say(text, level) {
   queueStatusEl.style.display = "block";
 }
 
+let queueRunning = false;
 onClick(queueBtn, async () => {
+  if (queueRunning) return; // a second press while one is still going must not queue everything again
+  queueRunning = true;
   queueLines.length = 0;
   setEnabled(queueBtn, false);
   try {
@@ -2596,6 +2898,14 @@ onClick(queueBtn, async () => {
       chosen = info.sequences.filter((q) => q.name === info.activeName);
       if (!chosen.length) chosen = info.sequences.slice(0, 1);
     }
+    // Each sequence once, even if the project holds two with the same name.
+    const seenNames = new Set();
+    chosen = chosen.filter((q) => {
+      const key = fileSafe(q.name).toLowerCase();
+      if (seenNames.has(key)) return false;
+      seenNames.add(key);
+      return true;
+    });
     if (!chosen.length) {
       say("No sequences are ticked. Open the ▾ list and tick the ones to render.", "warn");
       return;
@@ -2633,6 +2943,7 @@ onClick(queueBtn, async () => {
   } catch (e) {
     say("Couldn't queue to Media Encoder: " + (e && e.message ? e.message : e), "err");
   } finally {
+    queueRunning = false;
     setEnabled(queueBtn, true);
   }
 });
@@ -2692,7 +3003,9 @@ async function suggestPillFps() {
 
 const healthView = document.getElementById("healthView");
 const reportView = document.getElementById("reportView");
-const VIEW_TITLES = { setup: ["CLIP-N-SHIP", "PER"], pills: ["PILL", "GENERATOR"], health: ["HEALTH", "CHECK"], report: ["REPORT", "AN ISSUE"] };
+const settingsView = document.getElementById("settingsView");
+if (isWindows) document.getElementById("settingsIcon").setAttribute("src", "icons/win/gear.svg"); // vector copy, like the size icons
+const VIEW_TITLES = { setup: ["CLIP-N-SHIP", "PER"], pills: ["PILL", "GENERATOR"], health: ["HEALTH", "CHECK"], report: ["REPORT", "AN ISSUE"], settings: ["SETTINGS", ""] };
 function setView(view) {
   const [first, second] = VIEW_TITLES[view] || VIEW_TITLES.setup;
   // The big title follows the view: Clip-n-Shipper, Pill Generator, Health Check, Report an Issue.
@@ -2704,11 +3017,175 @@ function setView(view) {
   pillsView.style.display = view === "pills" ? "block" : "none";
   healthView.style.display = view === "health" ? "block" : "none";
   reportView.style.display = view === "report" ? "block" : "none";
+  settingsView.style.display = view === "settings" ? "block" : "none";
   tabSetup.className = view === "setup" ? "tab on" : "tab";
   tabPills.className = view === "pills" ? "tab on" : "tab";
   if (view === "pills") suggestPillFps();
   if (view === "health") runHealthCheck();
+  if (view === "settings") renderSettings();
 }
+// ---- Settings: project, sizes, names, pills ----
+
+const settingsProjectsEl = document.getElementById("settingsProjects");
+const settingsProjectNote = document.getElementById("settingsProjectNote");
+const settingsSizesEl = document.getElementById("settingsSizes");
+const settingsSizeNote = document.getElementById("settingsSizeNote");
+const settingsNamesNote = document.getElementById("settingsNamesNote");
+const settingsPillsNote = document.getElementById("settingsPillsNote");
+const settingsDeletePills = document.getElementById("settingsDeletePills");
+
+async function renderSettings() {
+  // Which project new sequences go to.
+  try {
+    const { project, list } = await resolveProject();
+    settingsProjectsEl.textContent = "";
+    for (const p of list) {
+      const chip = el("div", project && projectKey(p) === projectKey(project) ? "chip on" : "chip", p.name);
+      onClick(chip, async () => {
+        chosenProjectKey = projectKey(p);
+        await refreshStatus().catch(() => {});
+        renderSettings();
+      });
+      settingsProjectsEl.appendChild(chip);
+    }
+    settingsProjectNote.textContent = !list.length ? "No project is open." : list.length === 1 ? "Only one project is open." : "";
+  } catch (e) {
+    settingsProjectNote.textContent = "Couldn't read the open projects.";
+  }
+  // One size for every sequence.
+  settingsSizesEl.textContent = "";
+  const sameDim = cards.length && cards.every((c) => c.dim === cards[0].dim) ? cards[0].dim : null;
+  for (const dim of DIMENSIONS) {
+    const chip = el("div", dim === sameDim ? "chip on" : "chip", `${dim.label}  ${dim.width}×${dim.height}`);
+    onClick(chip, () => {
+      defaultDim = dim;
+      for (const c of cards) {
+        c.dim = dim;
+        c.paintSizeChips();
+      }
+      settingsSizeNote.textContent = `${cards.length} sequence${cards.length === 1 ? " is" : "s are"} now ${dim.label} (${dim.width}×${dim.height}). New sequences start at this size too.`;
+      renderSettings();
+    });
+    settingsSizesEl.appendChild(chip);
+  }
+}
+
+// Every streamer name in the sequences, once each, in order (for pasting into another pill maker).
+function collectStreamerNames() {
+  const names = [];
+  const seen = new Set();
+  const add = (name) => {
+    const t = String(name || "").replace(/\u00A0/g, " ").trim();
+    if (!t || seen.has(t.toLowerCase())) return;
+    seen.add(t.toLowerCase());
+    names.push(t);
+  };
+  for (const c of cards) {
+    for (const r of c.rows) {
+      const link = splitLinks(r.input.value)[0] || "";
+      if (!isClipUrl(link)) continue;
+      const kind = linkKind(link);
+      if (kind.type === "twitch") add(r.streamerName || kind.login);
+      else add(r.manual && r.manual.streamerName);
+      for (const x of r.extras) add(x.streamerName);
+    }
+  }
+  return names;
+}
+
+onClick(document.getElementById("settingsCopyNames"), async () => {
+  const names = collectStreamerNames();
+  if (!names.length) {
+    settingsNamesNote.textContent = "No streamer names yet. Paste some clip links first.";
+    return;
+  }
+  try {
+    await copyToClipboard(names.join("\n"));
+    settingsNamesNote.textContent = `Copied ${names.length} name${names.length === 1 ? "" : "s"}, one per line.`;
+  } catch (e) {
+    settingsNamesNote.textContent = "Couldn't copy: " + (e && e.message ? e.message : e);
+  }
+});
+
+// Pill clips in the timelines: every clip whose source is in the "02 Pills" bin.
+const PILLS_BIN_NAME = "02 Pills";
+async function findPillClips(project) {
+  const root = await project.getRootItem();
+  const bin = (await root.getItems()).find((i) => i.name === PILLS_BIN_NAME);
+  if (!bin) return { found: [], bySequence: [] };
+  const names = new Set();
+  for (const item of await ppro.FolderItem.cast(bin).getItems()) {
+    names.add(item.name);
+    names.add(item.name.replace(/\.[^.]+$/, ""));
+  }
+  const bySequence = [];
+  let found = [];
+  for (const sequence of await project.getSequences()) {
+    const hits = [];
+    const trackCount = await sequence.getVideoTrackCount();
+    for (let ti = 0; ti < trackCount; ti++) {
+      const track = await sequence.getVideoTrack(ti);
+      for (const item of track.getTrackItems(ppro.Constants.TrackItemType.CLIP, false)) {
+        try {
+          const source = await item.getProjectItem();
+          if (source && names.has(source.name)) hits.push(item);
+        } catch (e) {
+          // a clip with no project item (a title, say) isn't a pill
+        }
+      }
+    }
+    if (hits.length) bySequence.push({ sequence, items: hits });
+    found = found.concat(hits);
+  }
+  return { found, bySequence };
+}
+
+let pillDeleteArmed = null; // { count, until } after the first click
+onClick(settingsDeletePills, async () => {
+  try {
+    const project = await getTargetProject();
+    if (!project) {
+      settingsPillsNote.textContent = "Open a Premiere project first.";
+      return;
+    }
+    const { found, bySequence } = await findPillClips(project);
+    if (!found.length) {
+      pillDeleteArmed = null;
+      settingsDeletePills.textContent = "Delete all streamer pills";
+      settingsPillsNote.textContent = "No pills found in this project's sequences.";
+      return;
+    }
+    if (!pillDeleteArmed || Date.now() > pillDeleteArmed.until || pillDeleteArmed.count !== found.length) {
+      pillDeleteArmed = { count: found.length, until: Date.now() + 15000 };
+      settingsDeletePills.textContent = `Click again to delete ${found.length} pill${found.length === 1 ? "" : "s"}`;
+      settingsPillsNote.textContent = `Found ${found.length} pill${found.length === 1 ? "" : "s"} in ${bySequence.length} sequence${bySequence.length === 1 ? "" : "s"}. This removes them from the timelines only; the pill files stay in the "02 Pills" bin. Undo in Premiere with ⌘Z / Ctrl+Z.`;
+      return;
+    }
+    pillDeleteArmed = null;
+    settingsDeletePills.textContent = "Delete all streamer pills";
+    let removed = 0;
+    for (const { sequence, items } of bySequence) {
+      const editor = ppro.SequenceEditor.getEditor(sequence);
+      step("delete pills: " + items.length + " in " + sequence.name);
+      let ok = false;
+      ppro.TrackItemSelection.createEmptySelection((selection) => {
+        for (const item of items) selection.addItem(item, true);
+        project.lockedAccess(() => {
+          ok = project.executeTransaction((compound) => {
+            compound.addAction(editor.createRemoveItemsAction(selection, false, ppro.Constants.MediaType.VIDEO, false));
+          }, "Clip-n-Ship: delete streamer pills");
+        });
+      });
+      if (ok) removed += items.length;
+    }
+    settingsPillsNote.textContent = removed ? `Deleted ${removed} pill${removed === 1 ? "" : "s"}.` : "Premiere didn't remove them. Nothing was changed.";
+  } catch (e) {
+    settingsPillsNote.textContent = "Couldn't delete the pills: " + (e && e.message ? e.message : e);
+  }
+});
+
+onClick(document.getElementById("settingsBtn"), () => setView("settings"));
+onClick(document.getElementById("settingsBack"), () => setView("setup"));
 onClick(tabSetup, () => setView("setup"));
 onClick(tabPills, () => setView("pills"));
 
@@ -2834,8 +3311,13 @@ onClick(resetBtn, () => {
   cards.forEach((c) => sequencesEl.removeChild(c.card));
   cards.length = 0;
   lastPillColor = PILL_COLOR_FAMILIES[2][1];
-  setClearMode(false);
   stopRequested = false;
+  hideProgress();
+  doneBase = "";
+  doneLine.style.display = "none";
+  detailsOpen = false;
+  lastRunText = "";
+  okNotes = [];
   logLines = [];
   notices.length = 0;
   reportEl.style.display = "none";

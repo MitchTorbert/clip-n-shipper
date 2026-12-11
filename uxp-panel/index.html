@@ -34,7 +34,18 @@
     .tab.on { background: #561b7e; color: #ffffff; font-weight: 600; }
     #setupBtn { min-width: 150px; text-align: center; }
     .btn-sub { font-size: 9px; font-weight: 400; margin-top: 2px; color: #e8d7f4; white-space: nowrap; }
-    .project-pick { margin: 0 0 10px; }
+    .actions-main { display: flex; flex-direction: row; align-items: stretch; }
+    .btn.gear { display: flex; flex-direction: row; align-items: center; justify-content: center; width: 44px; padding: 0; margin: 0 6px 0 0; background: #9146ff; }
+    .gear-icon { width: 18px; height: 18px; }
+    .progress { margin: 0 0 10px; }
+    .bar { height: 8px; background: #250c37; border-radius: 3px; overflow: hidden; }
+    .bar-fill { height: 8px; width: 0%; background: #9146ff; }
+    .progress-text { color: #e8d7f4; font-size: 11px; margin-top: 4px; }
+    .done-line { margin: 0 0 10px; font-size: 12px; font-weight: 700; color: #ffffff; cursor: pointer; }
+    .done-line.ok { color: #7ee787; }
+    .done-line.warn { color: #ffd479; }
+    .done-line.err { color: #ff9b9b; }
+    .rep-diag { font-size: 10px; color: #c8c8d0; margin-top: 1px; word-break: break-word; }
     .title-hit { position: absolute; left: 0; top: 0; }
     .note-row { display: flex; flex-direction: row; align-items: center; }
     .note-text { color: #e8d7f4; font-size: 11px; }
@@ -117,6 +128,7 @@
        top/bottom padding pushed the text half out of view. */
     /* Windows only: the busy text ("Setting up... (1/2)") made Set Up Project wider than
        its spot, and Reset ended up drawn on top of it. Fixed width, one line. */
+    body.win .btn.gear { width: 44px; }
     body.win #setupBtn { width: 175px; min-width: 175px; padding: 10px 8px; box-sizing: border-box; white-space: nowrap; overflow: hidden; }
     body.win input.text { padding-top: 0; padding-bottom: 0; height: 30px; line-height: normal; }
     .clip-row {
@@ -240,7 +252,6 @@
     .rule { height: 1px; background: #7a4a9e; margin: 4px 0 12px; }
     .btn.disabled { opacity: 0.45; cursor: default; }
 
-    .mode-row { display: flex; flex-direction: row; flex-wrap: wrap; margin-bottom: 10px; }
     .chip.size { display: flex; flex-direction: row; align-items: center; justify-content: center; width: 38px; height: 26px; padding: 0; margin: 0 5px 0 0; }
     .size-icon { margin: 0; }
     .size-label { font-size: 11px; font-weight: 700; color: #ffffff; text-align: center; }
@@ -305,18 +316,22 @@
 
   <div id="addSeqBtn" class="btn big" role="button"></div>
 
-  <div id="modeRow" class="mode-row"></div>
-
   <div class="actions">
-    <div id="setupBtn" class="btn primary" role="button"><div id="setupLabel" class="btn-main">Set Up Project</div><div id="setupSub" class="btn-sub"></div></div>
+    <div class="actions-main">
+      <div id="setupBtn" class="btn primary" role="button"><div id="setupLabel" class="btn-main">Set Up Project</div><div id="setupSub" class="btn-sub"></div></div>
+      <div id="settingsBtn" class="btn gear" role="button"><img id="settingsIcon" class="gear-icon" src="icons/gear.png" /></div>
+    </div>
     <div class="actions-sub">
       <div id="stopBtn" class="btn disabled" role="button">Stop</div>
       <div id="resetBtn" class="btn" role="button">Reset</div>
     </div>
   </div>
 
-  <div id="projectPick" class="project-pick" style="display: none"></div>
-
+  <div id="progress" class="progress" style="display: none">
+    <div class="bar"><div id="barFill" class="bar-fill"></div></div>
+    <div id="progressText" class="progress-text"></div>
+  </div>
+  <div id="doneLine" class="done-line" style="display: none"></div>
   <div id="report" class="report" style="display: none"></div>
 
   <div class="rule"></div>
@@ -347,6 +362,26 @@
     </div>
     <div id="pillMakeBtn" class="btn primary big-make" role="button">Make Pills &amp; Add to Project</div>
     <div id="pillGenStatus" class="report" style="display: none"></div>
+  </div>
+
+  <div id="settingsView" style="display: none">
+    <div id="settingsBack" class="back-link">‹ Back</div>
+    <div class="card">
+      <div class="card-body">
+        <div class="field-label">Add new sequences to</div>
+        <div id="settingsProjects" class="chips"></div>
+        <div id="settingsProjectNote" class="pill-note"></div>
+        <div class="field-label">Set every sequence to the same size</div>
+        <div id="settingsSizes" class="chips"></div>
+        <div id="settingsSizeNote" class="pill-note"></div>
+        <div class="field-label">Streamer names</div>
+        <div id="settingsCopyNames" class="btn" role="button">Copy all streamer names</div>
+        <div id="settingsNamesNote" class="pill-note"></div>
+        <div class="field-label">Pills</div>
+        <div id="settingsDeletePills" class="btn" role="button">Delete all streamer pills</div>
+        <div id="settingsPillsNote" class="pill-note"></div>
+      </div>
+    </div>
   </div>
 
   <div id="healthView" style="display: none">

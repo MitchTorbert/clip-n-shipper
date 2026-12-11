@@ -49,3 +49,13 @@ installer's copy: run the repo's `server/index.js` with
 `env -i HOME=$HOME PATH="$I/bin:$I/node/bin:/usr/bin:/bin" CNS_BIN="$I/bin" CNS_PORT=8935 NODE_PATH="$I/app/server/node_modules" "$I/node/bin/node" server/index.js`
 (I = ~/Library/Application Support/Clip-n-Shipper). With CNS_BIN set, tools.js prefers the bundled tools.
 YouTube section downloads occasionally return 403; downloadClip retries (3 tries, web-only client on retries).
+
+
+## Things learned about Premiere's panel API (verified against the installed app, 2026-12)
+- `SequenceSettings.setVideoDisplayFormat` only accepts the named constants (23.976, 25, 29.97 drop / non-drop, feet+frames, frames). Any other number, such as 60 fps's 108, fails with "Illegal Parameter type". So the timecode display of a 30/50/60 fps sequence can't be set directly.
+- Fix used since 1.2.0: `Project.createSequenceWithPresetPath(name, path)` with a preset the helper writes (`server/sequencePreset.js`, same XML as Premiere's own `.sqpreset` files). The preset carries the matching timecode display (codes: 100=24, 101=25, 102=29.97 DF, 103=29.97 NDF, 104=30, 105=50, 106=59.94 DF, 107=59.94 NDF, 108=60, 110=23.976). The panel reads the display code back (`Sequence.getSequenceVideoTimeDisplayFormat`) and shows it in the run details.
+- Color labels exist only on project items (`ProjectItem.createSetColorLabelAction(0-15)`, `getColorLabelIndex`), not on timeline clips. The panel labels the footage and pill project items; timeline clips made from them are expected to follow (not yet confirmed by a real run).
+- Premiere itself crashes (not a catchable error) now and then inside the plugin engine; the `step:` lines in `~/Library/Logs/Adobe/Adobe Premiere Pro <year>/UXPLogs_*.log` show the last call before it.
+
+## Testing the panel without Premiere
+`tests/panel` runs the real `uxp-panel/index.js` in jsdom against a fake Premiere and a fake helper (`cd tests/panel && npm install && npm test`). It checks the panel's own logic, not what Premiere does with it. Add a check there when changing the panel's flow.
