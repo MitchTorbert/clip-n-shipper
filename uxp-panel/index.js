@@ -1,7 +1,7 @@
 const ppro = require("premierepro");
 
 // Bump on every edit so the panel header shows the reload actually took.
-const BUILD = "b46";
+const BUILD = "b47";
 const HELPER_BASE = "http://localhost:8934";
 // The facecam section is sized to the whole webcam at full width, so none of
 // the webcam gets trimmed; gameplay gets the rest. The facecam never takes
@@ -2018,6 +2018,7 @@ function pillClaimedElsewhere(login, exceptEntry) {
 // Extra pills for other streamers named in the clip: one preview pill each,
 // same color as the clip's own pill, each removable with its ×.
 function setExtraPills(entry, link, others) {
+  if (entry.extrasCleared === link) return; // cleared on purpose (Settings > Delete all pills)
   if (entry.extrasFor === link && entry.extras.length) return; // already set up for this link
   for (const x of entry.extras) {
     entry.block.removeChild(x.pillControls);
@@ -3035,6 +3036,7 @@ const settingsPillsNote = document.getElementById("settingsPillsNote");
 const settingsDeletePills = document.getElementById("settingsDeletePills");
 
 async function renderSettings() {
+  renderSettingsColors();
   // Which project new sequences go to.
   try {
     const { project, list } = await resolveProject();
@@ -3107,82 +3109,75 @@ onClick(document.getElementById("settingsCopyNames"), async () => {
   }
 });
 
-// Pill clips in the timelines: every clip whose source is in the "02 Pills" bin.
-const PILLS_BIN_NAME = "02 Pills";
-async function findPillClips(project) {
-  const root = await project.getRootItem();
-  const bin = (await root.getItems()).find((i) => i.name === PILLS_BIN_NAME);
-  if (!bin) return { found: [], bySequence: [] };
-  const names = new Set();
-  for (const item of await ppro.FolderItem.cast(bin).getItems()) {
-    names.add(item.name);
-    names.add(item.name.replace(/\.[^.]+$/, ""));
-  }
-  const bySequence = [];
-  let found = [];
-  for (const sequence of await project.getSequences()) {
-    const hits = [];
-    const trackCount = await sequence.getVideoTrackCount();
-    for (let ti = 0; ti < trackCount; ti++) {
-      const track = await sequence.getVideoTrack(ti);
-      for (const item of track.getTrackItems(ppro.Constants.TrackItemType.CLIP, false)) {
-        try {
-          const source = await item.getProjectItem();
-          if (source && names.has(source.name)) hits.push(item);
-        } catch (e) {
-          // a clip with no project item (a title, say) isn't a pill
-        }
-      }
+// Every pill the panel would make: one per Twitch row, X / YouTube row, and extra streamer.
+function allPanelPills() {
+  const pills = [];
+  for (const c of cards) {
+    for (const r of c.rows) {
+      pills.push(r, r.manual, ...r.extras);
     }
-    if (hits.length) bySequence.push({ sequence, items: hits });
-    found = found.concat(hits);
   }
-  return { found, bySequence };
+  return pills.filter(Boolean);
 }
 
-let pillDeleteArmed = null; // { count, until } after the first click
-onClick(settingsDeletePills, async () => {
-  try {
-    const project = await getTargetProject();
-    if (!project) {
-      settingsPillsNote.textContent = "Open a Premiere project first.";
-      return;
+// Takes the pills off the clips pasted in the panel (nothing in the project is touched).
+onClick(settingsDeletePills, () => {
+  let count = 0;
+  for (const c of cards) {
+    for (const r of c.rows) {
+      const hasClip = splitLinks(r.input.value).some(isClipUrl); // a blank row has no visible pill to count
+      for (const m of [r, r.manual]) {
+        if (hasClip && m && m.pill && m.pill.on) count++;
+        if (m && m.pill) {
+          m.pill.on = false;
+          m.duplicate = false;
+          if (m.repaintPill) m.repaintPill();
+        }
+      }
+      if (r.extras.length) {
+        if (hasClip) count += r.extras.length;
+        r.extrasCleared = r.extrasFor; // don't bring the extras back for this same link
+        for (const x of r.extras.slice()) x.onRemove();
+      }
     }
-    const { found, bySequence } = await findPillClips(project);
-    if (!found.length) {
-      pillDeleteArmed = null;
-      settingsDeletePills.textContent = "Delete all streamer pills";
-      settingsPillsNote.textContent = "No pills found in this project's sequences.";
-      return;
-    }
-    if (!pillDeleteArmed || Date.now() > pillDeleteArmed.until || pillDeleteArmed.count !== found.length) {
-      pillDeleteArmed = { count: found.length, until: Date.now() + 15000 };
-      settingsDeletePills.textContent = `Click again to delete ${found.length} pill${found.length === 1 ? "" : "s"}`;
-      settingsPillsNote.textContent = `Found ${found.length} pill${found.length === 1 ? "" : "s"} in ${bySequence.length} sequence${bySequence.length === 1 ? "" : "s"}. This removes them from the timelines only; the pill files stay in the "02 Pills" bin. Undo in Premiere with ⌘Z / Ctrl+Z.`;
-      return;
-    }
-    pillDeleteArmed = null;
-    settingsDeletePills.textContent = "Delete all streamer pills";
-    let removed = 0;
-    for (const { sequence, items } of bySequence) {
-      const editor = ppro.SequenceEditor.getEditor(sequence);
-      step("delete pills: " + items.length + " in " + sequence.name);
-      let ok = false;
-      ppro.TrackItemSelection.createEmptySelection((selection) => {
-        for (const item of items) selection.addItem(item, true);
-        project.lockedAccess(() => {
-          ok = project.executeTransaction((compound) => {
-            compound.addAction(editor.createRemoveItemsAction(selection, false, ppro.Constants.MediaType.VIDEO, false));
-          }, "Clip-n-Ship: delete streamer pills");
-        });
-      });
-      if (ok) removed += items.length;
-    }
-    settingsPillsNote.textContent = removed ? `Deleted ${removed} pill${removed === 1 ? "" : "s"}.` : "Premiere didn't remove them. Nothing was changed.";
-  } catch (e) {
-    settingsPillsNote.textContent = "Couldn't delete the pills: " + (e && e.message ? e.message : e);
   }
+  refreshPillRows();
+  settingsPillsNote.textContent = count
+    ? `Removed ${count} pill${count === 1 ? "" : "s"} from the clips in the panel. Use "+ Add pill" on a clip to bring one back.`
+    : "None of the clips in the panel have a pill.";
 });
+
+// One color for every pill in the panel (and the color new pills start with).
+const settingsColorsEl = document.getElementById("settingsColors");
+const settingsColorNote = document.getElementById("settingsColorNote");
+function renderSettingsColors() {
+  const pills = allPanelPills().filter((m) => m.pill && m.pill.on);
+  const sameHex = pills.length && pills.every((m) => m.pill.color.hex === pills[0].pill.color.hex) ? pills[0].pill.color.hex : "";
+  settingsColorsEl.textContent = "";
+  for (let shade = 0; shade < 4; shade++) {
+    const row = el("div", "palette-row");
+    PILL_COLOR_FAMILIES.forEach((family) => {
+      const color = family[shade];
+      const swatch = el("div", "palette-swatch", color.hex === sameHex ? "✓" : "");
+      swatch.style.background = color.hex;
+      swatch.style.color = isLightColor(color.hex) ? "#18181b" : "#ffffff";
+      onClick(swatch, () => {
+        lastPillColor = color;
+        let n = 0;
+        for (const m of allPanelPills()) {
+          if (!m.pill) continue;
+          m.pill.color = color;
+          if (m.pill.on) n++;
+          if (m.repaintPill) m.repaintPill();
+        }
+        settingsColorNote.textContent = n ? `${n} pill${n === 1 ? " is" : "s are"} now ${color.name}. New pills start in ${color.name} too.` : `New pills will start in ${color.name}.`;
+        renderSettingsColors();
+      });
+      row.appendChild(swatch);
+    });
+    settingsColorsEl.appendChild(row);
+  }
+}
 
 onClick(document.getElementById("settingsBtn"), () => setView("settings"));
 onClick(document.getElementById("settingsBack"), () => setView("setup"));

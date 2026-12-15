@@ -45,19 +45,38 @@ const d = w.document;
   sequences.pop();
   w.fetch = orig;
 
-  // --- delete pills: finds pill clips by their source in 02 Pills, asks twice
-  const pillsBin = rootItem.children.find((i) => i.name === "02 Pills");
-  const pillSrc = mkItem("cinna", {});
-  pillsBin.children = [pillSrc];
-  const fakeClip = { getProjectItem: async () => pillSrc };
-  const other = { getProjectItem: async () => mkItem("footage") };
-  const seq0 = sequences[0]; seq0.getVideoTrackCount = async () => 2; seq0.getVideoTrack = async (i) => ({ getTrackItems: () => (i === 1 ? [fakeClip, other] : [other]) });
-  let removed = 0; H.ppro.SequenceEditor.getEditor = () => ({ createRemoveItemsAction: (sel, rip, mt) => ({ run() { removed++; } }) });
+  // --- Settings: delete pills / one color only touch the clips pasted in the panel
+  T.setView("settings"); await sleep(20);
+  T.cards.slice(1).forEach(() => {});
+  const cardP = T.cards[0];
+  cardP.rows[0].input.value = "   https://www.twitch.tv/cinna/clip/AAA"; cardP.rows[0].pill.on = true;
+  cardP.rows[0].onLinkChanged();
+  // an extra streamer pill on the first row
+  w.eval("window.__addExtra = (r) => setExtraPills(r, splitLinks(r.input.value)[0], [{ login: 'friend', name: 'Friend' }])");
+  w.__addExtra(cardP.rows[0]);
+  check("a row can have an extra pill", cardP.rows[0].extras.length === 1);
+  const colorSwatches = [...d.querySelectorAll("#settingsColors .palette-swatch")];
+  check("color selector shows 8x4 swatches", colorSwatches.length === 32, colorSwatches.length);
+  const before = H.calls.length;
+  ev(colorSwatches[8], "mousedown"); await sleep(20); // second family, first shade
+  const hex = colorSwatches[8].style.background;
+  const pills = [cardP.rows[0], cardP.rows[0].manual, ...cardP.rows[0].extras];
+  check("every pill in the panel took the color", pills.every((m) => m.pill.color.hex === pills[0].pill.color.hex) && pills[0].pill.color.name === "Smoke", pills.map((m) => m.pill.color.name).join());
+  check("note names the color", /Smoke/.test(d.getElementById("settingsColorNote").textContent), d.getElementById("settingsColorNote").textContent);
+  check("color change touched nothing in the project", H.calls.length === before);
   const dp = d.getElementById("settingsDeletePills");
-  ev(dp, "mousedown"); await sleep(50);
-  check("first click only counts the pills", removed === 0 && /Click again to delete 1 pill/.test(dp.textContent), dp.textContent + "|" + removed);
-  ev(dp, "mousedown"); await sleep(50);
-  check("second click removes them", removed >= 1 && /Deleted 1 pill/.test(d.getElementById("settingsPillsNote").textContent), d.getElementById("settingsPillsNote").textContent);
+  ev(dp, "mousedown"); await sleep(30);
+  check("delete all: pills off on every pasted clip, extras gone", cardP.rows[0].pill.on === false && cardP.rows[0].extras.length === 0, JSON.stringify({ on: cardP.rows[0].pill.on, extras: cardP.rows[0].extras.length }));
+  check("delete all: says how many were removed", /Removed 3 pills/.test(d.getElementById("settingsPillsNote").textContent), d.getElementById("settingsPillsNote").textContent);
+  check("delete all: nothing in the project touched", !H.calls.some((x) => /remove|delete/i.test(x)) && H.calls.length === before);
+  // extras must not come back for the same link
+  cardP.rows[0].onLinkChanged(); await sleep(50);
+  check("extras stay gone for the same link", cardP.rows[0].extras.length === 0);
+  // a Run now sends no pill for that clip
+  calls.length = 0;
+  let sent = null; const prevFetch = w.fetch; w.fetch = async (u, o) => { if (String(u).endsWith("/process")) sent = JSON.parse(o.body); return prevFetch(u, o); };
+  await T.onSetupClick(); w.fetch = prevFetch;
+  check("a run after Delete all asks the helper for no pills", sent && sent.clips.every((c) => !c.pill || c.pill.enabled === false) && sent.clips.every((c) => !c.extraPills || c.extraPills.length === 0), JSON.stringify(sent && sent.clips.map((c) => [c.pill && c.pill.enabled, (c.extraPills || []).length])));
 
   // --- the restored link check
   const row = T.cards[0].rows[0];
