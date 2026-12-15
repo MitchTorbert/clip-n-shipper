@@ -78,6 +78,28 @@ const d = w.document;
   await T.onSetupClick(); w.fetch = prevFetch;
   check("a run after Delete all asks the helper for no pills", sent && sent.clips.every((c) => !c.pill || c.pill.enabled === false) && sent.clips.every((c) => !c.extraPills || c.extraPills.length === 0), JSON.stringify(sent && sent.clips.map((c) => [c.pill && c.pill.enabled, (c.extraPills || []).length])));
 
+  // --- "Frame" in a title asks about the size
+  w.eval("document.getElementById('resetBtn').dispatchEvent(new MouseEvent('mousedown'))"); await sleep(20);
+  const fc = T.cards[0];
+  w.eval("window.__rename = (c, t) => setTitle(c, t)"); w.__rename(fc, "Twitch_s150_Frame_9x16");
+  check("title with Frame shows a note under the size buttons", fc.frameNote.style.display === "block" && /Frame/.test(fc.frameNote.textContent), fc.frameNote.textContent);
+  check("no note for other titles", (w.__rename(fc, "Twitch_s150_Frames_9x16"), fc.frameNote.style.display === "block") === false && (w.__rename(fc, "Reframe it"), fc.frameNote.style.display !== "block"));
+  w.__rename(fc, "Twitch_s150_Frame_9x16");
+  fc.rows[0].input.value = "   https://www.twitch.tv/cinna/clip/AAA";
+  calls.length = 0; let started = 0; const f0 = w.fetch; w.fetch = async (u, o) => { if (String(u).endsWith("/process")) started++; return f0(u, o); };
+  await T.onSetupClick();
+  check("first Set Up press stops and asks", started === 0 && /Frame/.test(d.getElementById("doneLine").textContent) && !/Show details/.test(d.getElementById("doneLine").textContent), d.getElementById("doneLine").textContent);
+  await T.onSetupClick();
+  check("pressing again runs it with the size as is", started === 1 && /Complete/.test(d.getElementById("doneLine").textContent), started + " " + d.getElementById("doneLine").textContent);
+  // picking a size answers it
+  w.eval("document.getElementById('resetBtn').dispatchEvent(new MouseEvent('mousedown'))"); await sleep(20);
+  const fc2 = T.cards[0]; w.__rename(fc2, "Frame test"); fc2.rows[0].input.value = "   https://www.twitch.tv/cinna/clip/AAA";
+  ev(fc2.chips[1], "mousedown");
+  check("choosing a size clears the note", fc2.frameNote.style.display === "none");
+  started = 0; await T.onSetupClick();
+  check("and Set Up runs straight away", started === 1, started);
+  w.fetch = f0;
+
   // --- the restored link check
   const row = T.cards[0].rows[0];
   row.input.value = "   https://example.com/not-a-clip"; row.input.dispatchEvent(new w.Event("input", { bubbles: true }));

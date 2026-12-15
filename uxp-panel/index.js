@@ -1,7 +1,7 @@
 const ppro = require("premierepro");
 
 // Bump on every edit so the panel header shows the reload actually took.
-const BUILD = "b47";
+const BUILD = "b48";
 const HELPER_BASE = "http://localhost:8934";
 // The facecam section is sized to the whole webcam at full width, so none of
 // the webcam gets trimmed; gameplay gets the rest. The facecam never takes
@@ -1446,21 +1446,23 @@ function setProgress(fraction, text) {
 function hideProgress() {
   progressEl.style.display = "none";
 }
+let doneHasDetails = true;
 function paintDoneLine() {
-  doneLine.textContent = doneBase + "  " + (detailsOpen ? "Hide details ⬆" : "Show details ⬇");
+  doneLine.textContent = doneBase + (doneHasDetails ? "  " + (detailsOpen ? "Hide details ⬆" : "Show details ⬇") : "");
 }
 function setDetailsOpen(open) {
   detailsOpen = open;
   reportEl.style.display = open ? "block" : "none";
   if (doneBase) paintDoneLine();
 }
-function showDoneLine(level, text) {
+function showDoneLine(level, text, hasDetails = true) {
+  doneHasDetails = hasDetails;
   doneBase = (level === "err" ? ICON.err : level === "warn" ? ICON.warn : ICON.ok) + " " + text;
   doneLine.className = "done-line " + level;
   doneLine.style.display = "block";
   paintDoneLine();
 }
-onClick(doneLine, () => setDetailsOpen(!detailsOpen));
+onClick(doneLine, () => doneHasDetails && setDetailsOpen(!detailsOpen));
 
 const TIME_DISPLAY_NAMES = { 100: "24 fps", 101: "25 fps", 102: "29.97 fps drop-frame", 103: "29.97 fps non-drop", 104: "30 fps", 105: "50 fps", 106: "59.94 fps drop-frame", 107: "59.94 fps non-drop", 108: "60 fps", 109: "frames", 110: "23.976 fps" };
 
@@ -1698,9 +1700,21 @@ function fitTitle(c) {
   renderTitle(c);
 }
 
+// A title with the word "Frame" (also in names like Twitch_s150_Frame_9x16) needs its size checked:
+// the panel asks while the size hasn't been picked on purpose.
+const titleHasFrame = (text) => /(^|[^a-z])frame([^a-z]|$)/i.test(String(text || ""));
+function refreshFrameNote(c) {
+  if (!c.frameNote) return;
+  const show = titleHasFrame(c.titleText) && !c.sizeTouched;
+  c.frameNote.textContent = show ? `⚠️ The title says "Frame". The size is ${c.dim.label} (${c.dim.width}×${c.dim.height}). Pick the right size, or press Set Up Project again to keep it.` : "";
+  c.frameNote.style.display = show ? "block" : "none";
+}
+
 function setTitle(c, text) {
   c.titleText = text;
+  c.frameAck = false; // a new title asks again
   renderTitle(c);
+  refreshFrameNote(c);
 }
 
 function startRename(c) {
@@ -2313,7 +2327,10 @@ function addSequenceCard() {
     chip.appendChild(chip.labelEl);
     onClick(chip, () => {
       c.dim = dim;
+      c.sizeTouched = true;
+      c.frameAck = false;
       paintSizeChips();
+      refreshFrameNote(c);
     });
     chip.addEventListener("mouseenter", () => {
       chip.iconEl.style.display = "none";
@@ -2327,6 +2344,9 @@ function addSequenceCard() {
     chipsEl.appendChild(chip);
   });
   head.appendChild(chipsEl);
+  c.frameNote = el("div", "note");
+  c.frameNote.style.display = "none";
+  head.appendChild(c.frameNote);
   c.paintSizeChips = paintSizeChips;
   paintSizeChips();
   c.card.appendChild(head);
@@ -2435,6 +2455,18 @@ function stopSpinner() {
 }
 
 async function onSetupClick() {
+  // A title with "Frame" and a size nobody picked: ask first. Pressing Set Up Project again keeps the size.
+  const askAbout = cards.filter((c) => !c.rows.every((r) => !r.input.value.trim()) && titleHasFrame(c.titleText) && !c.sizeTouched && !c.frameAck);
+  if (askAbout.length) {
+    for (const c of askAbout) {
+      c.frameAck = true;
+      refreshFrameNote(c);
+    }
+    setDetailsOpen(false);
+    reportEl.style.display = "none";
+    showDoneLine("warn", askAbout.length === 1 ? `Nothing was started. "${askAbout[0].titleText}" has "Frame" in its title: is ${askAbout[0].dim.label} the right size? Pick one, or press Set Up Project again to keep it.` : `Nothing was started. ${askAbout.length} titles have "Frame" in them: check their sizes, or press Set Up Project again to keep them.`, false);
+    return;
+  }
   startSpinner();
   logLines = [];
   const startedAt = Date.now();
@@ -2445,6 +2477,7 @@ async function onSetupClick() {
   setDetailsOpen(false);
   doneBase = "";
   doneLine.style.display = "none";
+  doneHasDetails = true;
   setProgress(0.02, "Starting…");
   let outcome = null; // { level, text } when the run ends early
   const fail = (text, doneText) => {
@@ -3063,7 +3096,9 @@ async function renderSettings() {
       defaultDim = dim;
       for (const c of cards) {
         c.dim = dim;
+        c.sizeTouched = true;
         c.paintSizeChips();
+        refreshFrameNote(c);
       }
       settingsSizeNote.textContent = `${cards.length} sequence${cards.length === 1 ? " is" : "s are"} now ${dim.label} (${dim.width}×${dim.height}). New sequences start at this size too.`;
       renderSettings();
