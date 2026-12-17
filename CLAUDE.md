@@ -26,6 +26,10 @@ background for clips with no facecam, pills on V3+). It can also queue sequences
 - `WINDOWS_PORT.md` the Windows work: READ THIS FIRST if you're on a PC.
 
 ## Release process
+**Before every release, run `bash installer/add-new-sfx.sh`**: it copies any new sounds from the `New SFX` folder on
+Mitch's Desktop into `assets/` (existing files are never overwritten). Every audio file in `assets/` is copied into
+each project's `03 SFX` folder by the helper, so no list needs editing. Mention any added sounds in the release notes.
+
 Bump `VERSION` and push to main: the GitHub Action `.github/workflows/release.yml` runs
 `installer/build-release.sh` and publishes release `v<VERSION>` (marked latest) by itself. Editors run a
 one-line installer; updating = running it again. (Claude sessions can push but can't create releases directly.)

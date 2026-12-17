@@ -35,8 +35,14 @@ const HELPER_VERSION = (() => {
 const PILL_SERVICE_URL = "https://pill-generator-262830497959.us-central1.run.app";
 // Fixed addresses the panel's footer links can open (it never opens anything it supplies itself).
 const OPEN_TARGETS = { space150: "https://www.space150.com/", pillgen: PILL_SERVICE_URL + "/" };
-// Files every project gets in its SFX folder (kept next to the helper, so they travel with it).
-const SHARED_SFX = ["bleep2.mp3", "vine-boom.mp3", "huh.mp3", "anime-wow-sound-effect.mp3"].map((f) => path.join(__dirname, "..", "assets", f));
+// Every sound in assets/ goes into each project's SFX folder (kept next to the helper, so they travel with it).
+// A new sound only needs to be dropped into assets/ (installer/add-new-sfx.sh copies them from "New SFX").
+const SFX_EXTENSIONS = /\.(mp3|wav|aif|aiff|m4a)$/i;
+const SHARED_SFX = fs
+  .readdirSync(path.join(__dirname, "..", "assets"))
+  .filter((f) => SFX_EXTENSIONS.test(f) && !f.startsWith("."))
+  .sort()
+  .map((f) => path.join(__dirname, "..", "assets", f));
 // The two caption looks (each file name matches the style's name in Premiere, so each is imported once), dropped into each project's GFX folder.
 const SHARED_STYLES = ["Twitch Sutbitle SetUp-RoobertTW-Medium.prtextstyle", "Twitch Subtitles.prtextstyle", "tiktok_template.png", "instagram_reels_template.png"].map((f) => path.join(__dirname, "..", "assets", f));
 // Fraction of the pill generator's full size. 30% is the default the editing workflow uses.

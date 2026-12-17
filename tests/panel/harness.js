@@ -44,12 +44,14 @@ function mkSeq(name, st) {
   const q = { name, st, tracks: [[], []], getSettings: async () => ({ getVideoFrameRect: async () => ({ width: Number(q.st.size.split("x")[0]), height: Number(q.st.size.split("x")[1]) }), getVideoFrameRate: async () => ({ value: q.st.fps }), setVideoFrameRect: async (r) => { q.st.size = r.width + "x" + r.height; calls.push("setVideoFrameRect"); }, setVideoFrameRate: async (r) => { q.st.fps = r.value; calls.push("setVideoFrameRate"); }, createSetSettingsAction: 0 }), getSequenceVideoTimeDisplayFormat: async () => q.st.display, createSetSettingsAction: () => ({ run() {} }), getVideoTrackCount: async () => 3, getVideoTrack: async () => ({ getTrackItems: () => [mkTrackItem('v')] }), getAudioTrack: async () => ({ getTrackItems: () => (q.audioGone ? [] : [mkTrackItem('a')]) }) };
   sequences.push(q); return q;
 }
+const events = {}; // what the panel listens for in the fake Premiere
 const ppro = {
   Project: { getActiveProject: async () => project },
   ProjectUtils: { getProjectViewIds: async () => [], getProjectFromViewId: async () => project },
   FolderItem: { cast: (x) => x },
   RectF: function () {}, FrameRate: { createWithValue: (v) => ({ value: v }) },
-  Constants: { ExportType: { QUEUE_TO_AME: 2 }, VideoDisplayFormatType: { FPS_23_976: 110, FPS_25: 101, FPS_29_97: 102, FPS_29_97_NON_DROP: 103, FRAMES: 109 }, TrackItemType: { CLIP: 1 }, MediaType: { VIDEO: 1, AUDIO: 2 } },
+  Constants: { SequenceEvent: { ACTIVATED: 'activated', CLOSED: 'closed' }, ExportType: { QUEUE_TO_AME: 2 }, VideoDisplayFormatType: { FPS_23_976: 110, FPS_25: 101, FPS_29_97: 102, FPS_29_97_NON_DROP: 103, FRAMES: 109 }, TrackItemType: { CLIP: 1 }, MediaType: { VIDEO: 1, AUDIO: 2 } },
+  EventManager: { addGlobalEventListener: (name, fn) => { (events[name] = events[name] || []).push(fn); } },
   EncoderManager: { getManager: () => ({ isAMEInstalled: true, exportSequence: async () => true }) },
   TickTime: { createWithSeconds: (x) => x },
   SequenceEditor: { getEditor: (q) => ({ createInsertProjectItemAction: (item, t, v, a) => ({ run() { calls.push(`insert ${item.name} at ${t} V${v} A${a}`); } }), createOverwriteItemAction: (item, t, v) => ({ run() { calls.push(`pill ${item.name} at ${t} V${v}`); } }), createRemoveItemsAction: () => ({ run() { q.audioGone = true; } }) }) },
@@ -82,6 +84,6 @@ w.fetch = async (url, opts = {}) => {
 w.require = (name) => { if (name === "premierepro") return ppro; if (name === "uxp") return { host: { version: "26.5.1" }, versions: { plugin: "9.9.9" }, entrypoints: { setup() {} } }; if (name === "os") return { platform: () => "darwin" }; throw new Error("no module " + name); };
 w.console = console;
 
-w.eval(src + "\n;window.__t = { cards, collectSequences, collectStreamerNames, handlePaste, renderSettings, setView, labelFor, streamerLabels, buildSequence, createSequenceFromPreset, onSetupClick, queueRunning: () => queueRunning, DIMENSIONS, doneLine, addSequenceCard, rowsInfo: () => cards.map((c) => c.rows.length), get defaultDim() { return defaultDim; } };");
+w.eval(src + "\n;window.__t = { cards, collectSequences, collectStreamerNames, handlePaste, renderSettings, setView, labelFor, streamerLabels, buildSequence, createSequenceFromPreset, onSetupClick, queueRunning: () => queueRunning, DIMENSIONS, doneLine, addSequenceCard, rowsInfo: () => cards.map((c) => c.rows.length), get defaultDim() { return defaultDim; }, queueKey, refreshQueueUi, facecamTransform, queueState: { get selected() { return queueSelected; }, set touched(v) { queueTouched = v; }, get touched() { return queueTouched; } } };");
 const T = w.__t;
-module.exports = { w, T, project, sequences, calls, fetchLog, clipboard, check, ppro, rootItem, mkItem, done: () => { console.log(failures ? failures + " FAILED" : "all passed"); process.exit(failures ? 1 : 0); } };
+module.exports = { events, w, T, project, sequences, calls, fetchLog, clipboard, check, ppro, rootItem, mkItem, done: () => { console.log(failures ? failures + " FAILED" : "all passed"); process.exit(failures ? 1 : 0); } };

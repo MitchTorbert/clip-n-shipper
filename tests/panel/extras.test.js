@@ -39,10 +39,44 @@ const d = w.document;
   check("queue pressed 4 times quickly queues once", exports === 1, exports + " | " + d.getElementById("queueStatus").textContent);
   // two sequences with the same name must not both be queued
   const realLen = sequences.length;
+  const keyOf = (q) => T.queueKey(project, q);
   sequences.push(Object.assign({}, sequences[realLen - 1]));
-  exports = 0; w.eval("queueTouched = true; queueSelected = new Set(['" + sequences[realLen - 1].name + "'])"); ev(qb, "mousedown"); await sleep(300);
+  exports = 0; T.queueState.touched = true; T.queueState.selected.clear(); T.queueState.selected.add(keyOf(sequences[realLen - 1])); ev(qb, "mousedown"); await sleep(300);
   check("same-named sequences queue once", exports === 1, exports + " | " + d.getElementById("queueStatus").textContent);
   sequences.pop();
+  T.queueState.touched = false;
+
+  // --- queue list: count on the button, only open sequences, "view all" link
+  await T.refreshQueueUi();
+  check("button shows the count: current sequence = (1)", qb.textContent === "Queue to Media Encoder (1)", qb.textContent);
+  sequences.unshift({ name: "Closed A" }, { name: "Closed B" }); // in the project, not open in a tab
+  await T.refreshQueueUi();
+  const arrow = d.getElementById("queueArrow"); ev(arrow, "mousedown"); await sleep(30);
+  const listText = () => [...d.querySelectorAll("#queueList .queue-name")].map((n) => n.textContent.trim());
+  const ql = d.getElementById("queueList");
+  check("list shows only open sequences", listText().length >= 1 && !listText().some((t) => /Closed/.test(t)), listText().join("|"));
+  check("list ends with the view-all link", /View all sequences in open projects/.test(ql.lastChild.textContent), ql.lastChild.textContent);
+  ev(ql.lastChild, "mousedown"); await sleep(30);
+  check("view all adds the sequences that aren't open", listText().filter((t) => /Closed/.test(t)).length === 2 && listText().some((t) => /Closed A.*not open/.test(t)), listText().join("|"));
+  check("link flips to show only open", /Show only open sequences/.test(ql.lastChild.textContent), ql.lastChild.textContent);
+  const boxes = [...ql.querySelectorAll("input")];
+  const closedBox = boxes[listText().findIndex((t) => /Closed A/.test(t))];
+  closedBox.checked = true; closedBox.dispatchEvent(new w.Event("change"));
+  check("ticking one more makes the count (2)", qb.textContent === "Queue to Media Encoder (2)", qb.textContent);
+  exports = 0; ev(qb, "mousedown"); await sleep(400);
+  check("both ticked sequences are queued", exports === 2, exports + " | " + d.getElementById("queueStatus").textContent);
+  check("after queueing it is back to the current sequence only", qb.textContent === "Queue to Media Encoder (1)" && !/Closed/.test(listText().join("|")), qb.textContent + " | " + listText().join("|"));
+  // Premiere's own open / close announcements
+  H.events.activated[0]({ name: "Closed B" }); await sleep(30);
+  check("a sequence Premiere says was opened shows in the list", listText().some((t) => /Closed B/.test(t) && !/not open/.test(t)), listText().join("|"));
+  H.events.closed[0]({ name: "Closed B" }); await sleep(30);
+  check("and leaves it when it is closed", !listText().some((t) => /Closed B/.test(t)), listText().join("|"));
+  ev(arrow, "mousedown"); await sleep(10);
+  sequences.splice(0, 2);
+  // --- the facecam layer is only cropped at the bottom
+  const ft = T.facecamTransform(1920, 1080, { x: 0.70, y: 0.05, width: 0.25, height: 0.3, faceX: 0.78, faceY: 0.12, faceW: 0.08, faceH: 0.12 }, { x: 0, y: 0, w: 1080, h: 600 });
+  check("facecam: left, top and right are not cropped", ft.edges.left === 0 && ft.edges.top === 0 && ft.edges.right === 0, JSON.stringify(ft.edges));
+  check("facecam: bottom keeps the crop", ft.edges.bottom > 0 && ft.edges.bottom < 1, JSON.stringify(ft.edges));
   w.fetch = orig;
 
   // --- Settings: delete pills / one color only touch the clips pasted in the panel

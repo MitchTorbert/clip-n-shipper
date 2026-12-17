@@ -1,7 +1,7 @@
 const ppro = require("premierepro");
 
 // Bump on every edit so the panel header shows the reload actually took.
-const BUILD = "b48";
+const BUILD = "b49";
 const HELPER_BASE = "http://localhost:8934";
 // The facecam section is sized to the whole webcam at full width, so none of
 // the webcam gets trimmed; gameplay gets the rest. The facecam never takes
@@ -325,6 +325,7 @@ async function refreshStatus() {
   const helperUp = !!ping;
   const helperStale = !!(ping && ping.stale);
   const { project, list } = await resolveProject();
+  refreshQueueUi().catch(() => {}); // keeps the count on the Queue button right
   // The project the run will use, in small text on the button.
   const sub = document.getElementById("setupSub");
   if (sub) sub.textContent = project ? "Project: " + (project.name.length > 26 ? project.name.slice(0, 25) + "…" : project.name) : "No project open";
@@ -458,11 +459,13 @@ function facecamTransform(srcW, srcH, facecam, target) {
   const crop = { centerX: x0 + cropW / 2, centerY: y0 + cropH / 2, w: cropW, h: cropH };
   return {
     ...computeTransform(srcW, srcH, crop, target),
-    // The window as fractions of the source frame trimmed off each side, for the Crop effect.
+    // Only the bottom is cropped (it would spill into the gameplay section). The other sides run off the
+    // edge of the frame anyway, and leaving them uncropped means a face that was found a little off can
+    // be nudged by hand in Effect Controls without first undoing a crop on three sides.
     edges: {
-      left: x0 / srcW,
-      top: y0 / srcH,
-      right: (srcW - x0 - cropW) / srcW,
+      left: 0,
+      top: 0,
+      right: 0,
       bottom: (srcH - y0 - cropH) / srcH,
     },
   };
@@ -891,6 +894,7 @@ async function buildSequence(project, seq, fps) {
 
   step("setActiveSequence");
   await project.setActiveSequence(sequence);
+  markSequenceOpen(sequence);
   const after = await readSequenceDiag(sequence, settings);
   lastSequenceDiag = { ...after, via: viaPreset ? "from a frame-rate preset" : "from Premiere's default preset, then changed", timeDisplayWanted: fps ? TIME_DISPLAY_FOR_FPS[fps] : undefined, labels: {} };
   if (fps && after.timeDisplay !== undefined && TIME_DISPLAY_FOR_FPS[fps] !== undefined && after.timeDisplay !== TIME_DISPLAY_FOR_FPS[fps]) {
@@ -1495,6 +1499,7 @@ function diagnosticLines(sections, status) {
     if (d.labelNote) lines.push("  color labels: " + d.labelNote);
     for (const c of sec.clips) if (c.diag) lines.push("  " + c.diag);
   }
+  lines.push(`Sequence tabs: ${seqEventStats.listening ? "listening" : "not listening"}, ${seqEventStats.activated} opened, ${seqEventStats.closed} closed${seqEventStats.lastKeys ? ", event fields: " + seqEventStats.lastKeys : ""}`);
   return lines;
 }
 
@@ -2821,54 +2826,171 @@ onClick(stopBtn, onStopClick);
 addSeqBtn.appendChild(iconImg("icons/sequence.png"));
 addSeqBtn.appendChild(el("div", "btn-label", "Add new sequence"));
 onClick(addSeqBtn, addSequenceCard);
-// Queue sequences to Media Encoder, each pointed at the project's "05 Renders"
+// Queue sequences to Media Encoder, each pointed at its project's "05 Renders"
 // folder and using the standard H.264 preset ("Match Source - High bitrate").
-// By default only the current sequence is queued; the ▾ button lists every
-// sequence in the project to tick. Media Encoder is left to start the renders.
+// The ▾ list shows the sequences that are open in timeline tabs (in any open project) to tick;
+// "View all sequences in open projects" adds the ones that aren't open. With nothing ticked by
+// hand, the current sequence is queued. The button shows how many are ticked. Media Encoder is
+// left to start the renders.
 const queueBtn = document.getElementById("queueBtn");
 const queueArrow = document.getElementById("queueArrow");
 const queueList = document.getElementById("queueList");
-let queueSelected = new Set(); // sequence names ticked in the list
+let queueSelected = new Set(); // keys of the sequences ticked in the list (see queueKey)
 let queueTouched = false; // the user has ticked/unticked something
 let queueListOpen = false;
+let queueShowAll = false; // the list also shows sequences that aren't open in a timeline tab
 
 function fileSafe(name) {
   return String(name).replace(/[\/\\?%*:|"<>]/g, "-").trim() || "Sequence";
 }
 
-async function currentSequenceNames() {
-  const project = await getTargetProject();
-  if (!project) return null;
-  const sequences = await project.getSequences();
-  let active = null;
-  try {
-    active = await project.getActiveSequence();
-  } catch (e) {
-    // no active sequence
+// Premiere has no "is this sequence open?" question, but it announces when a sequence is
+// activated (its tab comes forward) or closed. The panel keeps its own tally from those, plus
+// the current sequence of each open project and any sequence the panel builds itself.
+const seqId = (q) => String((q && q.guid && q.guid.toString && q.guid.toString()) || (q && q.name) || "");
+const openSeqIds = new Set();
+const closedSeqIds = new Set();
+const seqEventStats = { activated: 0, closed: 0, lastKeys: "", listening: false };
+function markSequenceOpen(sequence) {
+  const id = seqId(sequence);
+  if (!id) return;
+  openSeqIds.add(id);
+  closedSeqIds.delete(id);
+}
+function eventSequenceIds(e) {
+  const ids = [];
+  for (const v of [e && e.id, e && e.guid, e && e.sequenceId, e && e.sequence && e.sequence.guid, e && e.target && e.target.guid]) {
+    if (v !== undefined && v !== null && String(v)) ids.push(String(v.toString ? v.toString() : v));
   }
-  return { project, sequences, activeName: active ? active.name : null };
+  if (!ids.length && e && e.name) ids.push(String(e.name));
+  return ids;
+}
+async function noteActiveSequences() {
+  try {
+    const { list } = await resolveProject();
+    for (const p of list) {
+      try {
+        const active = await p.getActiveSequence();
+        if (active) markSequenceOpen(active);
+      } catch (e) {
+        // that project has no active sequence
+      }
+    }
+  } catch (e) {
+    // nothing is open yet
+  }
+}
+function listenForSequenceTabs() {
+  try {
+    const events = ppro.Constants && ppro.Constants.SequenceEvent;
+    if (!ppro.EventManager || !ppro.EventManager.addGlobalEventListener || !events) return;
+    const note = (e) => {
+      try {
+        seqEventStats.lastKeys = e && typeof e === "object" ? Object.keys(e).join(",") : typeof e;
+      } catch (err) {
+        // keys aren't readable
+      }
+    };
+    ppro.EventManager.addGlobalEventListener(events.ACTIVATED, (e) => {
+      seqEventStats.activated++;
+      note(e);
+      for (const id of eventSequenceIds(e)) {
+        openSeqIds.add(id);
+        closedSeqIds.delete(id);
+      }
+      noteActiveSequences().then(() => refreshQueueUi()).catch(() => {});
+    });
+    ppro.EventManager.addGlobalEventListener(events.CLOSED, (e) => {
+      seqEventStats.closed++;
+      note(e);
+      for (const id of eventSequenceIds(e)) {
+        openSeqIds.delete(id);
+        closedSeqIds.add(id);
+      }
+      refreshQueueUi().catch(() => {});
+    });
+    seqEventStats.listening = true;
+  } catch (e) {
+    console.error("[clip-n-ship] couldn't listen for sequence tabs:", e);
+  }
 }
 
-async function refreshQueueList() {
-  const info = await currentSequenceNames();
-  queueList.textContent = "";
-  if (!info || !info.sequences.length) {
-    queueList.appendChild(el("div", "queue-empty", "No sequences in this project."));
-    return;
+// One entry per sequence in every open project: { project, sequence, name, key, isOpen, isCurrent }.
+const queueKey = (project, sequence) => projectKey(project) + "\u0001" + sequence.name;
+async function queueEntries() {
+  const { project: target, list } = await resolveProject();
+  await noteActiveSequences();
+  const entries = [];
+  let currentKey = null;
+  for (const project of list) {
+    let sequences = [];
+    try {
+      sequences = await project.getSequences();
+    } catch (e) {
+      continue;
+    }
+    let activeName = null;
+    try {
+      const active = await project.getActiveSequence();
+      activeName = active ? active.name : null;
+    } catch (e) {
+      // no active sequence
+    }
+    for (const sequence of sequences) {
+      const key = queueKey(project, sequence);
+      const isCurrent = !!target && projectKey(project) === projectKey(target) && sequence.name === activeName;
+      if (isCurrent) currentKey = key;
+      entries.push({ project, sequence, name: sequence.name, key, isCurrent, isOpen: isCurrent || (openSeqIds.has(seqId(sequence)) && !closedSeqIds.has(seqId(sequence))) });
+    }
   }
-  const names = info.sequences.map((q) => q.name);
-  if (!queueTouched) queueSelected = new Set(info.activeName ? [info.activeName] : names.slice(0, 1));
-  queueSelected = new Set([...queueSelected].filter((n) => names.includes(n)));
-  for (const name of names) {
+  return { target, entries, currentKey, multiProject: list.length > 1 };
+}
+
+// Which entries are ticked: what the user ticked, or (until they tick something) the current sequence.
+function queueChosen(info) {
+  if (!queueTouched) {
+    const first = info.entries.find((x) => x.key === info.currentKey) || info.entries.find((x) => x.isOpen) || info.entries[0];
+    queueSelected = new Set(first ? [first.key] : []);
+  }
+  const keys = new Set(info.entries.map((x) => x.key));
+  queueSelected = new Set([...queueSelected].filter((k) => keys.has(k)));
+  return info.entries.filter((x) => queueSelected.has(x.key));
+}
+
+function updateQueueLabel(count) {
+  queueBtn.textContent = count > 0 ? `Queue to Media Encoder (${count})` : "Queue to Media Encoder";
+}
+
+async function refreshQueueUi() {
+  const info = await queueEntries();
+  updateQueueLabel(queueChosen(info).length);
+  if (queueListOpen) renderQueueList(info);
+}
+
+function renderQueueList(info) {
+  queueList.textContent = "";
+  const shown = info.entries.filter((x) => queueShowAll || x.isOpen);
+  if (!info.target) {
+    queueList.appendChild(el("div", "queue-empty", "No project is open."));
+  } else if (!shown.length) {
+    queueList.appendChild(el("div", "queue-empty", queueShowAll ? "No sequences in the open projects." : "No sequences are open in a timeline tab."));
+  }
+  let lastProject = null;
+  for (const entry of shown) {
+    if (info.multiProject && projectKey(entry.project) !== lastProject) {
+      lastProject = projectKey(entry.project);
+      queueList.appendChild(el("div", "queue-project", entry.project.name));
+    }
     const row = el("div", "queue-row-item");
     const box = el("input");
     box.setAttribute("type", "checkbox");
-    box.checked = queueSelected.has(name);
-    const label = el("div", "queue-name", name + (name === info.activeName ? "  (current)" : ""));
+    box.checked = queueSelected.has(entry.key);
+    const label = el("div", "queue-name", entry.name + (entry.isCurrent ? "  (current)" : entry.isOpen ? "" : "  (not open)"));
     const toggle = (on) => {
       queueTouched = true;
-      if (on) queueSelected.add(name);
-      else queueSelected.delete(name);
+      if (on) queueSelected.add(entry.key);
+      else queueSelected.delete(entry.key);
+      updateQueueLabel(queueSelected.size);
     };
     box.addEventListener("change", () => toggle(box.checked));
     onClick(label, () => {
@@ -2879,6 +3001,14 @@ async function refreshQueueList() {
     row.appendChild(label);
     queueList.appendChild(row);
   }
+  if (info.target) {
+    const link = el("div", "queue-link", queueShowAll ? "Show only open sequences" : "View all sequences in open projects");
+    onClick(link, () => {
+      queueShowAll = !queueShowAll;
+      refreshQueueUi().catch((e) => log("Couldn't list the sequences: " + (e && e.message ? e.message : e), "err"));
+    });
+    queueList.appendChild(link);
+  }
 }
 
 onClick(queueArrow, async () => {
@@ -2887,7 +3017,7 @@ onClick(queueArrow, async () => {
   queueArrow.textContent = queueListOpen ? "▴" : "▾";
   if (queueListOpen) {
     try {
-      await refreshQueueList();
+      await refreshQueueUi();
     } catch (e) {
       log("Couldn't list the sequences: " + (e && e.message ? e.message : e), "err");
     }
@@ -2915,27 +3045,21 @@ onClick(queueBtn, async () => {
       say("The helper is not running. Restart your computer, or run the Clip-n-Shipper installer again. It starts the helper for you.", "err");
       return;
     }
-    const info = await currentSequenceNames();
-    if (!info) {
+    const info = await queueEntries();
+    if (!info.target) {
       say("Open a Premiere project first.", "err");
       return;
     }
-    if (!info.sequences.length) {
-      say("This project has no sequences to render.", "warn");
+    if (!info.entries.length) {
+      say("The open projects have no sequences to render.", "warn");
       return;
     }
-    // The ticked sequences; if the list was never opened, just the current one.
-    let chosen;
-    if (queueTouched || queueListOpen) {
-      chosen = info.sequences.filter((q) => queueSelected.has(q.name));
-    } else {
-      chosen = info.sequences.filter((q) => q.name === info.activeName);
-      if (!chosen.length) chosen = info.sequences.slice(0, 1);
-    }
-    // Each sequence once, even if the project holds two with the same name.
+    // The ticked sequences; with nothing ticked by hand, just the current one.
+    let chosen = queueChosen(info);
+    // Each sequence once per project, even if a project holds two with the same name.
     const seenNames = new Set();
-    chosen = chosen.filter((q) => {
-      const key = fileSafe(q.name).toLowerCase();
+    chosen = chosen.filter((x) => {
+      const key = projectKey(x.project) + "\u0001" + fileSafe(x.name).toLowerCase();
       if (seenNames.has(key)) return false;
       seenNames.add(key);
       return true;
@@ -2944,20 +3068,30 @@ onClick(queueBtn, async () => {
       say("No sequences are ticked. Open the ▾ list and tick the ones to render.", "warn");
       return;
     }
-    const res = await fetch(HELPER_BASE + "/render-info?projectDir=" + encodeURIComponent(dirname(info.project.path)));
-    const render = await res.json();
-    if (!render.preset) {
-      say("Couldn't find Premiere's H.264 preset (Match Source - High bitrate) on this Mac.", "err");
-      return;
-    }
     const encoder = ppro.EncoderManager.getManager();
     if (!encoder.isAMEInstalled) {
       say("Adobe Media Encoder isn't installed.", "err");
       return;
     }
-    say(`Queueing ${chosen.length} sequence(s) to Media Encoder → ${render.rendersDir}`);
+    // Each project's renders go to its own 05 Renders folder.
+    const renderByProject = new Map();
+    for (const x of chosen) {
+      const pk = projectKey(x.project);
+      if (renderByProject.has(pk)) continue;
+      const res = await fetch(HELPER_BASE + "/render-info?projectDir=" + encodeURIComponent(dirname(x.project.path)));
+      renderByProject.set(pk, await res.json());
+    }
+    for (const render of renderByProject.values()) {
+      if (!render.preset) {
+        say("Couldn't find Premiere's H.264 preset (Match Source - High bitrate) on this computer.", "err");
+        return;
+      }
+    }
+    say(`Queueing ${chosen.length} sequence(s) to Media Encoder`);
     let queued = 0;
-    for (const sequence of chosen) {
+    for (const x of chosen) {
+      const render = renderByProject.get(projectKey(x.project));
+      const sequence = x.sequence;
       const outFile = joinPath(render.rendersDir, `${fileSafe(sequence.name)}.mp4`);
       try {
         const ok = await encoder.exportSequence(sequence, ppro.Constants.ExportType.QUEUE_TO_AME, outFile, render.preset, true);
@@ -2973,7 +3107,8 @@ onClick(queueBtn, async () => {
     }
     say(queued ? "Open Media Encoder and press Start when you're ready to render." : "Nothing was queued.", queued ? "ok" : "err");
     queueTouched = false; // next time, the current sequence is the default again
-    if (queueListOpen) await refreshQueueList();
+    queueShowAll = false;
+    await refreshQueueUi().catch(() => {});
   } catch (e) {
     say("Couldn't queue to Media Encoder: " + (e && e.message ? e.message : e), "err");
   } finally {
@@ -2981,6 +3116,7 @@ onClick(queueBtn, async () => {
     setEnabled(queueBtn, true);
   }
 });
+listenForSequenceTabs();
 
 // ---- Pill Generator view ----
 // The same options as the Pill Generator website (name, color, Ambassador, size,
